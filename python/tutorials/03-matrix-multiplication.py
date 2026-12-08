@@ -156,6 +156,18 @@ import triton.language as tl
 
 DEVICE = triton.runtime.driver.active.get_active_torch_device()
 
+# Apply the measured preset only on GB10 with ptxas 13.4.
+_target = triton.runtime.driver.active.get_current_target()
+_PTXAS_DIALS = {}
+if (_target.backend == "cuda" and _target.arch == 121
+        and (triton.knobs.runtime.override_arch or "sm121") == "sm121"
+        and not triton.knobs.nvidia.disable_ptxas_opt and not triton.knobs.nvidia.ptxas_options
+        and not triton.knobs.compilation.instrumentation_mode):
+    from triton.backends.nvidia.compiler import get_ptxas
+
+    if get_ptxas(_target.arch).version == "13.4":
+        _PTXAS_DIALS = {"ptxas-options": "--override-directive-values --maxrregcount=152"}
+
 
 def is_cuda():
     return triton.runtime.driver.active.get_current_target().backend == "cuda"
@@ -229,7 +241,7 @@ def get_autotune_config():
     configs=get_autotune_config(),
     key=['M', 'N', 'K'],
 )
-@triton.jit
+@triton.jit(dials=_PTXAS_DIALS)
 def matmul_kernel(
         # Pointers to matrices
         a_ptr, b_ptr, c_ptr,

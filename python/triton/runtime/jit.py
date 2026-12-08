@@ -4,6 +4,7 @@ import copy
 import hashlib
 import inspect
 import itertools
+import json
 import threading
 import re
 import textwrap
@@ -384,7 +385,6 @@ def serialize_specialization_data(name, signature, constants, attrs, options, ke
         for key, value in constants.items()
     }
 
-    import json
     obj = {
         'name': name, 'signature': signature, 'constant_keys': [list(x) for x in constants.keys()], 'constant_vals':
         list(constants.values()), 'attrs_keys': [list(x) for x in attrs.keys()], 'attrs_vals': list(attrs.values()),
@@ -609,13 +609,16 @@ def _replace_jit_callables(obj):
 
 
 def compute_cache_key(kernel_key_cache, specialization, options):
-    key = (tuple(specialization), str(options))
+    if "dials" in options:
+        options = options | {"dials": json.dumps(options["dials"], sort_keys=True)}
+    options_key = str(options)
+    key = (tuple(specialization), options_key)
     cache_key = kernel_key_cache.get(key, None)
     if cache_key is not None:
         return cache_key
 
     # Replace JITCallable objects with their hash, so the cache key will change if the src is updated
-    cache_key = str(_replace_jit_callables(specialization)) + str(options)
+    cache_key = str(_replace_jit_callables(specialization)) + options_key
     kernel_key_cache[key] = cache_key
     return cache_key
 
@@ -707,8 +710,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return {}, {}, target, backend, binder
 
     def _pack_args(self, backend, kwargs, bound_args, specialization, options):
-        # options
-        options = backend.parse_options(kwargs)
+        # Backends can mutate the dictionary while resolving option defaults.
+        parsed_options = backend.parse_options(options.copy())
         # signature
         sigkeys = [x.name for x in self.params]
         sigvals = [x[0] for x in specialization]
@@ -717,8 +720,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
         assert "device_type" not in kwargs, "device_type option is deprecated; current target will be used"
         assert "device" not in kwargs, "device option is deprecated; current device will be used"
         assert "stream" not in kwargs, "stream option is deprecated; current stream will be used"
-        for k in kwargs:
-            if k not in options.__dict__ and k not in sigkeys:
+        for k in options:
+            if k not in parsed_options.__dict__:
                 raise KeyError("Keyword argument %s was specified but unrecognised" % k)
         # constexprs
         constexprs = find_paths_if(sigvals, lambda _, val: val == "constexpr")
@@ -728,7 +731,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
         attrs = find_paths_if(attrvals, lambda _, x: isinstance(x, str))
         attrs = {k: backend.parse_attr(get_iterable_path(attrvals, k)) for k in attrs}
 
-        return options, signature, constexprs, attrs
+        return parsed_options, signature, constexprs, attrs
 
     def run(self, *args, grid, warmup, **kwargs):
         kwargs["debug"] = kwargs.get("debug", self.debug) or knobs.runtime.debug
@@ -747,6 +750,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
         # specialization is list[tuple[str, Any]], where first element of tuple is
         # the type and the second parameter is the 'specialization' value.
         bound_args, specialization, options = binder(*args, **kwargs)
+        if self._dials:
+            options["dials"] = self._dials
 
         # add a cache field to the kernel specializations for kernel specific
         # pass pipelines
@@ -791,7 +796,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return self._fn_name if self._repr is None else self._repr(_)
 
     def __init__(self, fn, version=None, do_not_specialize=None, do_not_specialize_on_alignment=None, debug=None,
-                 noinline=None, repr=None, launch_metadata=None):
+                 noinline=None, repr=None, launch_metadata=None, *, dials: dict[str, Any] | None = None):
+        self._dials = dict(dials) if dials is not None else {}
         do_not_specialize = do_not_specialize if do_not_specialize else []
         do_not_specialize_on_alignment = do_not_specialize_on_alignment if do_not_specialize_on_alignment else []
 
@@ -832,7 +838,6 @@ class JITFunction(JITCallable, KernelInterface[T]):
         self.pre_run_hooks = []
 
     def preload(self, specialization_data):
-        import json
         import triton.language as tl
         device = driver.active.get_current_device()
         deserialized_obj = json.loads(specialization_data)
@@ -961,6 +966,7 @@ def jit(
     do_not_specialize_on_alignment: Optional[Iterable[int | str]] = None,
     debug: Optional[bool] = None,
     noinline: Optional[bool] = None,
+    dials: dict[str, Any] | None = None,
 ) -> Callable[[T], JITFunction[T]]:
     ...
 
@@ -975,6 +981,7 @@ def jit(
     do_not_specialize_on_alignment: Optional[Iterable[int | str]] = None,
     debug: Optional[bool] = None,
     noinline: Optional[bool] = None,
+    dials: dict[str, Any] | None = None,
 ) -> KernelInterface[T]:
     """
     Decorator for JIT-compiling a function using the Triton compiler.
@@ -992,6 +999,8 @@ def jit(
 
     :param fn: the function to be jit-compiled
     :type fn: Callable
+    :param dials: JSON-compatible compiler configuration forwarded to compilation stages.
+        On CUDA, "ptxas-options" takes precedence over "ptx_options".
     """
 
     def decorator(fn: T) -> JITFunction[T]:
@@ -1010,6 +1019,7 @@ def jit(
                 noinline=noinline,
                 repr=repr,
                 launch_metadata=launch_metadata,
+                dials=dials,
             )
 
     if fn is not None:
