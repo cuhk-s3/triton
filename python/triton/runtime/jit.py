@@ -1001,6 +1001,7 @@ def jit(
     :type fn: Callable
     :param dials: JSON-compatible compiler configuration forwarded to compilation stages.
         On CUDA, "ptxas-options" takes precedence over "ptx_options".
+        "llvm-opt-level" selects the LLVM IR optimization level (integer 0-3, default 3).
     """
 
     def decorator(fn: T) -> JITFunction[T]:
