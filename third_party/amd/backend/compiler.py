@@ -3,7 +3,7 @@ from triton._C.mlir.passmanager import PassManager
 from triton._C.libtriton import ir, llvm, amd
 from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ctypes
 from typing import Any, Dict, Tuple
 from types import ModuleType
@@ -297,6 +297,8 @@ class HIPOptions:
 
     # WGP/CU execution mode for gfx10, gfx11 and gfx120x; ignored on other targets.
     wgp_cu_mode: str = "wgp"
+    # Accepted for JIT compatibility. HIP stages do not consume dials.
+    dials: dict[str, Any] = field(default_factory=dict, hash=False)
 
     def __post_init__(self):
         if self.wgp_cu_mode not in ("wgp", "cu"):

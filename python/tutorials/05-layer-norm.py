@@ -44,6 +44,18 @@ except ModuleNotFoundError:
 
 DEVICE = triton.runtime.driver.active.get_active_torch_device()
 
+# Apply the measured preset only on GB10 with ptxas 13.4.
+_target = triton.runtime.driver.active.get_current_target()
+_FWD_DIALS = {}
+if (_target.backend == "cuda" and _target.arch == 121
+        and (triton.knobs.runtime.override_arch or "sm121") == "sm121"
+        and not triton.knobs.nvidia.disable_ptxas_opt and not triton.knobs.nvidia.ptxas_options
+        and not triton.knobs.compilation.instrumentation_mode):
+    from triton.backends.nvidia.compiler import get_ptxas
+
+    if get_ptxas(_target.arch).version == "13.4":
+        _FWD_DIALS = {"ptxas-options": "-dscm=cs"}
+
 
 @triton.jit
 def _layer_norm_fwd_fused(
@@ -93,6 +105,10 @@ def _layer_norm_fwd_fused(
         y = x_hat * w + b
         # Write output
         tl.store(Y + cols, y, mask=mask)
+
+
+if _FWD_DIALS:
+    _layer_norm_fwd_tuned = triton.jit(dials=_FWD_DIALS)(_layer_norm_fwd_fused.fn)
 
 
 # %%
@@ -248,8 +264,10 @@ class LayerNorm(torch.autograd.Function):
             raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
         # heuristics for number of warps
         num_warps = min(max(BLOCK_SIZE // 256, 1), 8)
+        # The GB10 preset was tuned for four warps only.
+        fwd_kernel = _layer_norm_fwd_tuned if _FWD_DIALS and num_warps == 4 else _layer_norm_fwd_fused
         # enqueue kernel
-        _layer_norm_fwd_fused[(M, )](  #
+        fwd_kernel[(M, )](  #
             x_arg, y, weight, bias, mean, rstd,  #
             x_arg.stride(0), N, eps,  #
             BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps, num_ctas=1)

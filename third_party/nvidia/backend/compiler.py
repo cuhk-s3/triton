@@ -11,6 +11,7 @@ import functools
 from typing import Any, Dict, Tuple, Optional
 from types import ModuleType
 import hashlib
+import json
 import re
 import tempfile
 import signal
@@ -149,7 +150,7 @@ class CUDAOptions:
     instrumentation_mode: str = ""
     fpsan_homomorphic_casts: bool = False
     min_shared_mem: Optional[int] = None
-    pipeline: dict[str, str] = field(default_factory=dict, hash=False)
+    dials: dict[str, Any] = field(default_factory=dict, hash=False)
 
     def __post_init__(self):
         object.__setattr__(self, "pipeline", dict(sorted(self.pipeline.items())))
@@ -170,6 +171,7 @@ class CUDAOptions:
 
     def hash(self):
         hash_dict = dict(self.__dict__)
+        hash_dict["dials"] = json.dumps(self.dials, sort_keys=True)
         hash_dict["extern_libs"] = tuple((k, file_hash(v)) for k, v in sorted(hash_dict["extern_libs"]))
         key = "_".join([f"{name}-{val}" for name, val in sorted(hash_dict.items())])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -633,7 +635,9 @@ class CUDABackend(BaseBackend):
             disable_opt = ['--opt-level', '0'] if knobs.nvidia.disable_ptxas_opt else []
 
             # Accept more ptxas options if provided
-            ptx_extra_options = opt.ptx_options.split(" ") if opt.ptx_options else []
+            ptxas_dial = opt.dials.get("ptxas-options")
+            ptx_options = opt.ptx_options if ptxas_dial is None or not isinstance(ptxas_dial, str) else ptxas_dial
+            ptx_extra_options = ptx_options.split(" ") if ptx_options else []
 
             # -Ofc mid miscompiles some large ConSan kernels into invalid global
             # accesses; -O1 keeps compile time reasonable without that ptxas bug.
