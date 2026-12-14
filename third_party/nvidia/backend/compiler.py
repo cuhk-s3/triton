@@ -86,9 +86,17 @@ def get_ptx_version_from_options(options, arch: int):
     return ptx_version
 
 
-def get_llvm_flags():
+def get_llvm_flags(options):
     """LLVM command line flags used throughout NVIDIA LLVM lowering."""
-    return ["nvptx-mad-wide-opt", "nvptx-short-ptr"]
+    dials = options.dials
+    settings = {
+        "nvptx-mad-wide-opt": dials.get("nvptx-mad-wide-opt", True),
+        "nvptx-short-ptr": dials.get("nvptx-short-ptr", True),
+    } | dials.get("llvm-flags", {})
+    return [
+        f"{name}={str(value).lower() if type(value) is bool else value}"
+        for name, value in sorted(settings.items())
+    ]
 
 
 @functools.lru_cache()
@@ -263,6 +271,9 @@ class CUDABackend(BaseBackend):
             device = driver.active.get_current_device()
             device_max = driver.active.utils.get_device_properties(device)["max_shared_mem"]
             args["min_shared_mem"] = max(args.get("min_shared_mem", 0), device_max)
+
+        if not isinstance(args.get("dials", {}).get("llvm-flags", {}), dict):
+            raise ValueError('CUDA dial "llvm-flags" must be a dictionary')
 
         args["max_num_imprecise_acc_default"] = 2**30 if capability == 90 else 0
 
@@ -513,7 +524,7 @@ class CUDABackend(BaseBackend):
         proc = sm_arch_from_capability(cap_llvm)
         features = get_features(options, cap_llvm)
         triple = 'nvptx64-nvidia-cuda'
-        flags = get_llvm_flags()
+        flags = get_llvm_flags(options)
         llvm.attach_datalayout(llvm_mod, triple, proc, features, flags)
         if options.enable_reflect_ftz:
             nvidia.set_nvvm_reflect_ftz(llvm_mod)
@@ -565,7 +576,7 @@ class CUDABackend(BaseBackend):
 
         proc = sm_arch_from_capability(cap_llvm)
         features = get_features(opt, cap_llvm)
-        flags = get_llvm_flags()
+        flags = get_llvm_flags(opt)
         canonicalize_gep = is_enabled(opt, "fpsan")
         ret = llvm.translate_to_asm(src, triple, proc, features, flags, opt.enable_fp_fusion, False, canonicalize_gep,
                                     sched4reg=opt.sched4reg)
