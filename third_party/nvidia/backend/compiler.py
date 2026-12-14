@@ -432,18 +432,41 @@ class CUDABackend(BaseBackend):
         if opt.clc:
             nvidia.passes.ttnvgpuir.add_to_clc(pm)
         # optimize TTGIR
+        choices = opt.dials.get("layout-choices", {})
+        tracing = opt.dials.get("layout-trace", False)
+        if type(tracing) is not bool:
+            raise ValueError("layout-trace must be a boolean")
+        if not isinstance(choices, dict):
+            raise ValueError('layout-choices expects a dictionary such as {"0.3": 1}')
+        by_pass = {}
+        for key, value in choices.items():
+            if not isinstance(key, str) or not re.fullmatch(r"(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)", key):
+                raise ValueError(f"invalid layout key {key!r}, expected 'pass.decision'")
+            site, decision = map(int, key.split("."))
+            if decision >= 2**32 or type(value) is not int or not 0 <= value < 2**32:
+                raise ValueError(f"layout-choices[{key!r}] requires uint32 decision and candidate indices")
+            by_pass.setdefault(site, {})[decision] = value
+        traces = []
+
+        def add_layout_pass():
+            if tracing or "layout-choices" in opt.dials:
+                row = by_pass.pop(len(traces), {})
+                traces.append(passes.ttgpuir.add_traced_layout_pass(pm, row))
+            else:
+                passes.ttgpuir.add_remove_layout_conversions(pm)
+
         descriptor_vector_width_bits = opt.dials.get("descriptor-vector-width-bits", 128)
         passes.ttgpuir.add_coalesce(pm, descriptor_vector_width_bits)
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
         cga_preferred_m_chunk_size = opt.dials.get("cga-preferred-m-chunk-size", 128)
         nvidia.passes.ttnvgpuir.add_assign_cga_layouts(pm, cga_preferred_m_chunk_size)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        add_layout_pass()
         nvidia.passes.ttnvgpuir.add_optimize_cta_locality(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        add_layout_pass()
         passes.ttgpuir.add_optimize_thread_locality(pm)
         passes.ttgpuir.add_accelerate_matmul(pm)
         nvidia.passes.ttnvgpuir.add_check_matmul_two_cta(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        add_layout_pass()
         passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
         nvidia.passes.ttnvgpuir.add_optimize_descriptor_encoding(pm)
         _add_loop_aware_cse(pm, opt.dials, "ttgir-loop-aware-cse-early")
@@ -487,7 +510,7 @@ class CUDABackend(BaseBackend):
             nvidia.passes.ttnvgpuir.add_tma_lowering(pm)
         if capability // 10 >= 10:
             nvidia.passes.ttnvgpuir.add_lower_clc(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
+        add_layout_pass()
         nvidia.passes.ttnvgpuir.add_interleave_tmem(pm)
         passes.ttgpuir.add_reduce_data_duplication(pm)
         add_if_enabled("reorder-instructions", passes.ttgpuir.add_reorder_instructions)
@@ -505,7 +528,26 @@ class CUDABackend(BaseBackend):
             passes.common.add_canonicalizer(pm)
             passes.common.add_cse(pm)
 
-        pm.run(mod, 'make_ttgir')
+        if by_pass:
+            raise ValueError(f"unknown layout pass {min(by_pass)} for {len(traces)} passes")
+        try:
+            pm.run(mod, 'make_ttgir')
+        except RuntimeError as error:
+            if traces:
+                error.layout_trace = [json.loads(read_trace()) for read_trace in traces]
+            raise
+        if traces:
+            trace = [json.loads(read_trace()) for read_trace in traces]
+            for row in trace:
+                for decision in row:
+                    identity = {k: v for k, v in decision.items() if k != "choice"}
+                    decision["digest"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+            metadata["layout_trace"] = trace
+            metadata["layout_space"] = {
+                f"{site}.{d['id']}": list(range(len(d["candidates"])))
+                for site, row in enumerate(trace)
+                for d in row
+            }
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 

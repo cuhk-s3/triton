@@ -22,6 +22,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "llvm/Support/JSON.h"
 #include <deque>
 #include <functional>
 
@@ -79,6 +80,8 @@ public:
   void setEncoding(ValueRange values, LayoutInfo &info,
                    SmallVector<Value> &changed, Operation *op);
   // Resolve cases where a value has multiple layouts associated to it.
+  LogicalResult applyLayoutChoices(const std::map<unsigned, unsigned> &choices,
+                                   llvm::json::Array &decisions);
   void resolveConflicts();
   // Rewrite the IR for the full module.
   void rewrite();
@@ -372,6 +375,70 @@ void LayoutPropagation::propagateLayout() {
 
     queue.insert(queue.end(), changed.begin(), changed.end());
   }
+}
+
+static llvm::json::Object describeLayout(Attribute attr) {
+  auto layout = cast<BlockedEncodingAttr>(attr);
+  std::string cga;
+  llvm::raw_string_ostream os(cga);
+  os << getCGALayout(attr);
+  return llvm::json::Object{
+      {"size_per_thread", llvm::json::Array(layout.getSizePerThread())},
+      {"threads_per_warp", llvm::json::Array(layout.getThreadsPerWarp())},
+      {"warps_per_cta", llvm::json::Array(layout.getWarpsPerCTA())},
+      {"order", llvm::json::Array(layout.getOrder())},
+      {"cga_layout", cga}};
+}
+
+// Record in IR order. Only explicit choices bypass normal conflict resolution.
+LogicalResult LayoutPropagation::applyLayoutChoices(
+    const std::map<unsigned, unsigned> &choices, llvm::json::Array &decisions) {
+  auto result =
+      funcOp.walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
+        if (op->getNumResults() != 1)
+          return WalkResult::advance();
+        Value value = op->getResult(0);
+        auto pos = layouts.find(value);
+        if (pos == layouts.end())
+          return WalkResult::advance();
+        auto &candidates = pos->second.encodings;
+        if (candidates.size() < 2 || !op->hasTrait<OpTrait::Elementwise>() ||
+            !isMemoryEffectFree(op) || isLayoutAnchor(op) ||
+            !llvm::all_of(candidates, [&](Attribute e) {
+              return isa<BlockedEncodingAttr>(e) &&
+                     getCGALayout(e) == getCGALayout(candidates.front());
+            }))
+          return WalkResult::advance();
+
+        size_t id = decisions.size();
+        auto choice = choices.find(id);
+        size_t index = choice == choices.end() ? 0 : choice->second;
+        if (index >= candidates.size()) {
+          op->emitError("layout choice out of range at decision ")
+              << id << ": " << index << " for " << candidates.size()
+              << " candidates";
+          return WalkResult::interrupt();
+        }
+        llvm::json::Array encodings;
+        for (Attribute e : candidates)
+          encodings.push_back(describeLayout(e));
+        decisions.push_back(llvm::json::Object{
+            {"id", id},
+            {"function", funcOp.getName().str()},
+            {"op", op->getName().getStringRef().str()},
+            {"shape", llvm::json::Array(
+                          cast<RankedTensorType>(value.getType()).getShape())},
+            {"candidates", std::move(encodings)},
+            {"default", 0},
+            {"choice", index}});
+        if (choice != choices.end()) {
+          Attribute chosen = candidates[index];
+          candidates.clear();
+          candidates.insert(chosen);
+        }
+        return WalkResult::advance();
+      });
+  return failure(result.wasInterrupted());
 }
 
 void LayoutPropagation::resolveConflicts() {
@@ -1570,6 +1637,9 @@ public:
       TritonGPURemoveLayoutConversionsPass>::
       TritonGPURemoveLayoutConversionsBase;
 
+  std::map<unsigned, unsigned> choices;
+  std::shared_ptr<llvm::json::Array> decisions;
+
   // Cleanup convert ops.
   void cleanupConvertOps() {
     MLIRContext *context = &getContext();
@@ -1591,13 +1661,26 @@ public:
     ModuleOp m = getOperation();
 
     // 1. Propagate layout forward starting from "anchor" ops.
-    m.walk([](FuncOp funcOp) {
+    auto result = m.walk([&](FuncOp funcOp) -> WalkResult {
       LayoutPropagation layoutPropagation(funcOp);
       layoutPropagation.initAnchorLayout();
       layoutPropagation.propagateLayout();
+      if (decisions &&
+          failed(layoutPropagation.applyLayoutChoices(choices, *decisions)))
+        return WalkResult::interrupt();
       layoutPropagation.resolveConflicts();
       layoutPropagation.rewrite();
+      return WalkResult::advance();
     });
+    if (result.wasInterrupted())
+      return signalPassFailure();
+    if (decisions && !choices.empty() &&
+        choices.rbegin()->first >= decisions->size()) {
+      m.emitError("unknown layout decision ")
+          << choices.rbegin()->first << " for " << decisions->size()
+          << " decisions";
+      return signalPassFailure();
+    }
 
     LLVM_DEBUG({
       DBGS() << "Module after propagating layouts forward:\n";
@@ -1655,5 +1738,14 @@ public:
     });
   }
 };
+
+std::unique_ptr<Pass>
+createTracedLayoutPass(std::map<unsigned, unsigned> choices,
+                       std::shared_ptr<llvm::json::Array> decisions) {
+  auto pass = std::make_unique<TritonGPURemoveLayoutConversionsPass>();
+  pass->choices = std::move(choices);
+  pass->decisions = std::move(decisions);
+  return pass;
+}
 
 } // namespace mlir::triton::gpu

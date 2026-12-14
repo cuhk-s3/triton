@@ -13,8 +13,10 @@
 #include "triton/Dialect/TritonInstrument/Transforms/Passes.h"
 #include "triton/Target/LLVMIR/Passes.h"
 #include "triton/Tools/PluginUtils.h"
+#include "llvm/Support/JSON.h"
 #include <memory>
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/map.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 #include <string>
@@ -88,6 +90,18 @@ void init_triton_passes_ttgpuir(py::module_ &m) {
   using namespace mlir;
   using namespace mlir::triton::gpu;
   using namespace mlir::triton::instrument;
+  m.def("add_traced_layout_pass",
+        [](PassManager &pm, std::map<unsigned, unsigned> choices) {
+          auto decisions = std::make_shared<llvm::json::Array>();
+          pm.addPass(createTracedLayoutPass(std::move(choices), decisions));
+          // Read the decisions only after the pass manager has run.
+          return py::cpp_function([decisions]() {
+            std::string text;
+            llvm::raw_string_ostream os(text);
+            os << llvm::json::Value(llvm::json::Array(*decisions));
+            return text;
+          });
+        });
   ADD_PASS_WRAPPER_0("add_coalesce", createTritonGPUCoalesce);
   ADD_PASS_OPTION_WRAPPER_1("add_coalesce", createTritonGPUCoalesce, int);
   ADD_PASS_WRAPPER_0("add_optimize_thread_locality",
