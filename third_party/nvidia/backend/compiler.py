@@ -22,6 +22,56 @@ from pathlib import Path
 instrument = functools.partial(_instrument, backend="nvidia")
 
 
+_PTXAS_OPTIONS = (
+    "register-usage-level", "allow-expensive-optimizations",
+    "def-load-cache", "def-store-cache", "force-load-cache", "force-store-cache",
+)
+
+
+def _format_flag(name, value):
+    return f"{name}={str(value).lower() if isinstance(value, bool) else value}"
+
+
+def _ptxas_flags(dials, *, allow_opt):
+    flags = []
+    if allow_opt:
+        if "ptxas-opt-level" in dials:
+            flags.append(f"--opt-level={dials['ptxas-opt-level']}")
+        if "ptxas-fast-compile" in dials:
+            flags.append(f"--Ofast-compile={dials['ptxas-fast-compile']}")
+    flags.extend(_format_flag(f"--{name}", dials[f"ptxas-{name}"])
+                 for name in _PTXAS_OPTIONS if f"ptxas-{name}" in dials)
+    if dials.get("ptxas-disable-optimizer-constants", False):
+        flags.append("--disable-optimizer-constants")
+    return flags
+
+
+def _add_optional_pass(pm, dials, name, add_pass):
+    if dials.get(name, True):
+        add_pass(pm)
+
+
+def _add_canonicalizer(pm, dials):
+    # Keep the linked MLIR defaults when no canonicalizer tuning was requested.
+    if not any(name.startswith("canonicalizer-") for name in dials):
+        passes.common.add_canonicalizer(pm)
+        return
+    iterations = dials.get("canonicalizer-max-iterations", 10)
+    rewrites = dials.get("canonicalizer-max-rewrites", -1)
+    if type(iterations) is not int or not 1 <= iterations < 2**63:
+        raise ValueError('CUDA dial "canonicalizer-max-iterations" must be a positive int64')
+    if type(rewrites) is not int or not (rewrites == -1 or 1 <= rewrites < 2**63):
+        raise ValueError('CUDA dial "canonicalizer-max-rewrites" must be a positive int64 or -1')
+    passes.common.add_canonicalizer(
+        pm,
+        dials.get("canonicalizer-top-down", True),
+        dials.get("canonicalizer-region-simplify", "normal"),
+        iterations,
+        rewrites,
+        dials.get("canonicalizer-cse-between-iterations", False),
+    )
+
+
 def min_dot_size(target: GPUTarget):
 
     def check_dot_compatibility(lhs_type, rhs_type) -> Tuple[int, int, int]:  # [m, n, k]
@@ -95,10 +145,7 @@ def get_llvm_flags(options):
         "nvptx-mad-wide-opt": dials.get("nvptx-mad-wide-opt", True),
         "nvptx-short-ptr": dials.get("nvptx-short-ptr", True),
     } | dials.get("llvm-flags", {})
-    return [
-        f"{name}={str(value).lower() if type(value) is bool else value}"
-        for name, value in sorted(settings.items())
-    ]
+    return [_format_flag(name, value) for name, value in sorted(settings.items())]
 
 
 @functools.lru_cache()
@@ -129,6 +176,21 @@ def sm_arch_from_capability(capability: int):
 
 @dataclass(frozen=True)
 class CUDAOptions:
+    """CUDA compiler dials use kebab-case names. See each stage for defaults.
+
+    LLVM: llvm-flags overrides individual NVPTX flags. The llvm-loop-* switches
+    set pipeline preferences. llvm-pre-vectorize-instcombine-iterations=0 skips
+    only Triton's extra InstCombine pass.
+
+    MLIR: canonicalizer-* controls common top-level passes. Max rewrites is per
+    iteration (-1 for unlimited). Stage CSE and SCCP switches leave nested and
+    sanitizer-specific cleanup unchanged.
+
+    ptxas: omitted flags use assembler defaults except for the register allocation
+    workaround. Extra ptxas-options follow individual flags and replace ptx_options.
+    Debug and sanitizer modes keep their optimization-level overrides.
+    """
+
     num_warps: int = 4
     num_ctas: int = 1
     num_stages: int = 3
@@ -238,15 +300,14 @@ class CUDABackend(BaseBackend):
         if args.get("instrumentation_mode", ""):
             # Instrumentation can require more registers than the user-specified limit.
             args["maxnreg"] = None
-        for name, default in (("llvm-opt-level", 3), ("llvm-codegen-opt-level", 3),
-                              ("ptxas-reg-alloc-opt-level", 2)):
-            level = args.get("dials", {}).get(name, default)
-            if type(level) is not int or not 0 <= level <= 3:
+        dials = args.get("dials", {})
+        for name in ("llvm-opt-level", "llvm-codegen-opt-level"):
+            if name in dials and (type(dials[name]) is not int or not 0 <= dials[name] <= 3):
                 raise ValueError(f'CUDA dial "{name}" must be an integer from 0 to 3')
-        descriptor_vector_width_bits = args.get("dials", {}).get("descriptor-vector-width-bits", 128)
+        descriptor_vector_width_bits = dials.get("descriptor-vector-width-bits", 128)
         if type(descriptor_vector_width_bits) is not int or descriptor_vector_width_bits not in (64, 128):
             raise ValueError('CUDA dial "descriptor-vector-width-bits" must be 64 or 128')
-        cga_preferred_m_chunk_size = args.get("dials", {}).get("cga-preferred-m-chunk-size", 128)
+        cga_preferred_m_chunk_size = dials.get("cga-preferred-m-chunk-size", 128)
         if type(cga_preferred_m_chunk_size) is not int or cga_preferred_m_chunk_size not in (64, 128):
             raise ValueError('CUDA dial "cga-preferred-m-chunk-size" must be 64 or 128')
         capability = int(self._parse_arch(args["arch"]))
@@ -277,7 +338,7 @@ class CUDABackend(BaseBackend):
             device_max = driver.active.utils.get_device_properties(device)["max_shared_mem"]
             args["min_shared_mem"] = max(args.get("min_shared_mem", 0), device_max)
 
-        if not isinstance(args.get("dials", {}).get("llvm-flags", {}), dict):
+        if not isinstance(dials.get("llvm-flags", {}), dict):
             raise ValueError('CUDA dial "llvm-flags" must be a dictionary')
 
         args["max_num_imprecise_acc_default"] = 2**30 if capability == 90 else 0
@@ -345,16 +406,19 @@ class CUDABackend(BaseBackend):
 
     @staticmethod
     def make_ttir(mod, metadata, opt, capability):
-        pm = PassManager(context=mod.context)
-        enable_debug(pm, mod.context)
-        if "ttir" in opt.pipeline:
-            pm.add(opt.pipeline["ttir"])
-        else:
-            CUDABackend._build_ttir_pipeline(pm, capability)
-
-        ir.enable_reproducer(pm, mod, 'make_ttir')
-        with source_diagnostics(mod.context):
-            pm.run(mod.operation)
+        pm = ir.pass_manager(mod.context)
+        add_if_enabled = functools.partial(_add_optional_pass, pm, opt.dials)
+        pm.enable_debug()
+        passes.common.add_inliner(pm)
+        if capability // 10 < 9:
+            passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
+        _add_canonicalizer(pm, opt.dials)
+        passes.ttir.add_combine(pm)
+        add_if_enabled("reorder-broadcast", passes.ttir.add_reorder_broadcast)
+        add_if_enabled("ttir-cse", passes.common.add_cse)
+        passes.common.add_symbol_dce(pm)
+        passes.ttir.add_loop_unroll(pm)
+        pm.run(mod, 'make_ttir')
         return mod
 
     @staticmethod
@@ -426,6 +490,7 @@ class CUDABackend(BaseBackend):
             mod.operation.attributes["ttg.maxnreg"] = i32_attr(opt.maxnreg, context=mod.context)
 
         pm = ir.pass_manager(mod.context)
+        add_if_enabled = functools.partial(_add_optional_pass, pm, opt.dials)
         dump_enabled = pm.enable_debug()
         emuTF32 = (capability // 10 >= 8)
         passes.ttir.add_convert_to_ttgpuir(pm, f"cuda:{capability}", opt.num_warps, 32, opt.num_ctas)
@@ -446,13 +511,13 @@ class CUDABackend(BaseBackend):
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
         nvidia.passes.ttnvgpuir.add_optimize_descriptor_encoding(pm)
-        passes.ttir.add_loop_aware_cse(pm)
+        add_if_enabled("loop-aware-cse", passes.ttir.add_loop_aware_cse)
         if capability // 10 in [8, 9]:
             passes.ttgpuir.add_fuse_nested_loops(pm)
             passes.common.add_canonicalizer(pm)
-            passes.ttir.add_triton_licm(pm)
+            add_if_enabled("triton-licm", passes.ttir.add_triton_licm)
             passes.common.add_canonicalizer(pm)
-            passes.ttgpuir.add_combine_tensor_select_and_if(pm)
+            add_if_enabled("combine-tensor-select-and-if", passes.ttgpuir.add_combine_tensor_select_and_if)
             nvidia.passes.hopper.add_hopper_warpspec(pm, opt.num_stages, dump_enabled)
             passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
             passes.ttgpuir.add_schedule_loops(pm)
@@ -460,7 +525,7 @@ class CUDABackend(BaseBackend):
         elif capability // 10 >= 10:
             passes.ttgpuir.add_fuse_nested_loops(pm)
             passes.common.add_canonicalizer(pm)
-            passes.ttir.add_triton_licm(pm)
+            add_if_enabled("triton-licm", passes.ttir.add_triton_licm)
             passes.ttgpuir.add_optimize_accumulator_init(pm)
             passes.ttgpuir.add_hoist_tmem_alloc(pm, False)
             nvidia.passes.ttnvgpuir.add_promote_lhs_to_tmem(pm)
@@ -469,12 +534,41 @@ class CUDABackend(BaseBackend):
             passes.ttgpuir.add_warp_specialize(pm, opt.num_stages)
             passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
             passes.ttgpuir.add_optimize_partition_warps(pm, descriptor_vector_width_bits)
-            passes.ttgpuir.add_combine_tensor_select_and_if(pm)
+            add_if_enabled("combine-tensor-select-and-if", passes.ttgpuir.add_combine_tensor_select_and_if)
             # hoist again and allow hoisting out of if statements
             passes.ttgpuir.add_hoist_tmem_alloc(pm, True)
             nvidia.passes.ttnvgpuir.add_remove_tmem_tokens(pm)
         else:
-            CUDABackend._build_ttgir_pipeline(pm, opt, capability, dump_enabled)
+            add_if_enabled("triton-licm", passes.ttir.add_triton_licm)
+        _add_canonicalizer(pm, opt.dials)
+        add_if_enabled("loop-aware-cse", passes.ttir.add_loop_aware_cse)
+        if capability // 10 == 8:
+            passes.ttgpuir.add_prefetch(pm)
+        passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
+        passes.ttgpuir.add_coalesce_async_copy(pm)
+        nvidia.passes.ttnvgpuir.add_optimize_tmem_layouts(pm)
+        nvidia.passes.ttnvgpuir.add_tmem_load_reduce(pm)
+        if capability // 10 >= 9:
+            nvidia.passes.ttnvgpuir.add_tma_lowering(pm)
+        if capability // 10 >= 10:
+            nvidia.passes.ttnvgpuir.add_lower_clc(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm)
+        nvidia.passes.ttnvgpuir.add_interleave_tmem(pm)
+        passes.ttgpuir.add_reduce_data_duplication(pm)
+        add_if_enabled("reorder-instructions", passes.ttgpuir.add_reorder_instructions)
+        add_if_enabled("loop-aware-cse", passes.ttir.add_loop_aware_cse)
+        passes.common.add_symbol_dce(pm)
+        nvidia.passes.ttnvgpuir.add_fence_insertion(pm, capability)
+        nvidia.passes.ttnvgpuir.add_lower_mma(pm)
+        nvidia.passes.ttnvgpuir.add_hoist_mbarrier_lifecycle(pm, capability)
+        add_if_enabled("ttgir-sccp", passes.common.add_sccp)
+        add_if_enabled("ttgir-cse", passes.common.add_cse)
+        _add_canonicalizer(pm, opt.dials)
+        if is_enabled(opt, "fpsan"):
+            passes.ttgpuir.add_fp_sanitizer(pm, opt.fpsan_homomorphic_casts)
+            passes.ttgpuir.add_remove_layout_conversions(pm, True)
+            passes.common.add_canonicalizer(pm)
+            passes.common.add_cse(pm)
 
         ir.enable_reproducer(pm, mod, 'make_ttgir')
         with source_diagnostics(mod.context):
@@ -497,35 +591,54 @@ class CUDABackend(BaseBackend):
 
     def gluon_to_ttgir(self, src, metadata, options, capability):
         mod = src
-        pm = PassManager(context=mod.context)
-        enable_debug(pm, mod.context)
-        if "gluon" in options.pipeline:
-            pm.add(options.pipeline["gluon"])
-        else:
-            CUDABackend._build_gluon_pipeline(pm, options)
+        pm = ir.pass_manager(mod.context)
+        add_if_enabled = functools.partial(_add_optional_pass, pm, options.dials)
+        pm.enable_debug()
 
-        ir.enable_reproducer(pm, mod, 'gluon_to_ttgir')
-        with source_diagnostics(mod.context):
-            pm.run(mod.operation)
-        metadata["tensordesc_meta"] = ir.get_tensordesc_metadata(mod)
+        passes.gluon.add_inliner(pm)
+        passes.gluon.add_infer_coalesced_encodings(pm)
+        passes.gluon.add_resolve_auto_encodings(pm)
+        nvidia.passes.ttnvgpuir.add_tma_lowering(pm)
+        passes.gluon.add_canonicalizer(pm)
+        add_if_enabled("ttgir-sccp", passes.common.add_sccp)
+        add_if_enabled("loop-aware-cse", passes.ttir.add_loop_aware_cse)
+        passes.gluon.add_canonicalizer(pm)
+        add_if_enabled("combine-tensor-select-and-if", passes.ttgpuir.add_combine_tensor_select_and_if)
+        passes.common.add_symbol_dce(pm)
+        nvidia.passes.ttnvgpuir.add_check_matmul_two_cta(pm)
+
+        if is_enabled(options, "fpsan"):
+            passes.ttgpuir.add_fp_sanitizer(pm, options.fpsan_homomorphic_casts)
+        if any(is_enabled(options, mode) for mode in ["consan", "fpsan"]):
+            passes.ttgpuir.add_remove_layout_conversions(pm, True)
+            passes.common.add_canonicalizer(pm)
+            passes.common.add_cse(pm)
+
+        pm.run(mod, 'gluon_to_ttgir')
+        metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
     def _build_llir_pipeline(self, pm, options, capability, context):
         ptx_version = get_ptx_version_from_options(options, self.target.arch)
 
+        mod = src
+        # TritonGPU -> LLVM-IR (MLIR)
+        pm = ir.pass_manager(mod.context)
+        add_if_enabled = functools.partial(_add_optional_pass, pm, options.dials)
+        pm.enable_debug()
+
         if is_enabled(options, "gsan"):
             # GSan introduces layout conversions, so it must run before shared-memory allocation.
             pm.add("tritoninstrument-global-sanitizer")
 
-        pm.add("tritongpu-combine-tensor-select-and-if")
-        consan = is_enabled(options, "consan")
-        pm.add(f"tritongpu-allocate-warp-groups{{instrumented={consan}}}")
-        pm.add("convert-scf-to-cf,gluon-inline")
-        if consan:
-            pm.add("tritoninstrument-prepare-consan-captures{target=nvidia}")
-        target_opts = f"{{compute-capability={capability} ptx-version={ptx_version}}}"
-        pm.add(f"allocate-shared-memory-nv{target_opts}")
-        pm.add("triton-tensor-memory-allocation")
+        add_if_enabled("combine-tensor-select-and-if", passes.ttgpuir.add_combine_tensor_select_and_if)
+        passes.ttgpuir.add_allocate_warp_groups(pm, is_enabled(options, "consan"))
+        passes.convert.add_scf_to_cf(pm)
+        passes.gluon.add_inliner(pm)
+        if is_enabled(options, "consan"):
+            passes.ttgpuir.add_prepare_consan_captures(pm, "nvidia")
+        nvidia.passes.ttgpuir.add_allocate_shared_memory_nv(pm, capability, ptx_version)
+        nvidia.passes.ttnvgpuir.add_allocate_tensor_memory(pm)
         # Instrumentation point here so an extension can override IRs above (e.g., ttir and ttgir).
         instrument(pm, point="ttgpuir-to-llvmir", context=context)
         pm.add(f"triton-nvidia-gpu-proxy-fence-insertion{{compute-capability={capability}}}")
@@ -539,12 +652,17 @@ class CUDABackend(BaseBackend):
         pm.add(f"convert-triton-gpu-to-llvm{target_opts}")
         pm.add(f"initialize-ws-cluster-barriers{target_opts}")
         if options.min_shared_mem is not None:
-            pm.add(f"set-minimum-shared-memory{{minimum-size={options.min_shared_mem}}}")
-        pm.add("llvm.func(canonicalize-llvm-ir),cse")
+            nvidia.passes.ttgpuir.add_set_minimum_shared_memory(pm, options.min_shared_mem)
+        passes.ttgpuir.add_canonicalize_llvm_ir(pm)
+        add_if_enabled("llir-cse", passes.common.add_cse)
         # Lower Proton segment values before warp specialization captures partition operands.
-        instrument(pm, point="llvmir-to-llvm", context=context)
-        pm.add("convert-warp-specialize-to-llvm,convert-nv-gpu-to-llvm")
-        pm.add("canonicalize,cse,symbol-dce,convert-nvvm-to-llvm")
+        instrument(pm, point="llvmir-to-llvm", context=mod.context)
+        nvidia.passes.ttnvgpuir.add_warp_specialize_to_llvm(pm)
+        nvidia.passes.ttnvgpuir.add_nvgpu_to_llvm(pm)
+        _add_canonicalizer(pm, options.dials)
+        add_if_enabled("llir-cse", passes.common.add_cse)
+        passes.common.add_symbol_dce(pm)
+        passes.convert.add_nvvm_to_llvm(pm)
 
         if not knobs.compilation.disable_line_info and not knobs.compilation.dump_ir_extract_di_local_variables:
             pm.add("enable-line-info")
@@ -610,6 +728,14 @@ class CUDABackend(BaseBackend):
             paths = [path for (name, path) in options.extern_libs]
             llvm.link_extern_libs(llvm_mod, paths)
 
+        # Omit the iteration count by default so the linked LLVM sets its own limit.
+        tuning = {}
+        if "llvm-pre-vectorize-instcombine-iterations" in options.dials:
+            count = options.dials["llvm-pre-vectorize-instcombine-iterations"]
+            if type(count) is not int or not 0 <= count < 2**32:
+                raise ValueError('CUDA dial "llvm-pre-vectorize-instcombine-iterations" must be a uint32')
+            tuning["pre_vectorize_instcombine_iterations"] = count
+
         # Work around ptxas rejecting PTX generated by the LLVM SLP vectorizer on sm_80.
         llvm.optimize_module(
             llvm_mod,
@@ -617,8 +743,14 @@ class CUDABackend(BaseBackend):
             # Same LLVM flags as make_ptx: compilations sharing a process only
             # run in parallel while their flag sets are identical.
             flags=flags,
-            disable_slp_vectorizer=capability == 80,
+            disable_slp_vectorizer=capability == 80 or not options.dials.get("llvm-slp-vectorization", True),
+            disable_vector_combine=not options.dials.get("llvm-vector-combine", True),
             expand_masked_div_rem=True,
+            loop_unrolling=options.dials.get("llvm-loop-unrolling", True),
+            loop_interleaving=options.dials.get("llvm-loop-interleaving", True),
+            loop_vectorization=options.dials.get("llvm-loop-vectorization", True),
+            break_struct_phi=options.dials.get("llvm-break-struct-phi", True),
+            **tuning,
         )
 
         # Get some metadata
@@ -654,7 +786,7 @@ class CUDABackend(BaseBackend):
         proc = sm_arch_from_capability(cap_llvm)
         features = get_features(opt, cap_llvm)
         flags = get_llvm_flags(opt)
-        canonicalize_gep = is_enabled(opt, "fpsan")
+        canonicalize_gep = is_enabled(opt, "fpsan") or opt.dials.get("llvm-canonicalize-gep", False)
         ret = llvm.translate_to_asm(src, triple, proc, features, flags, opt.enable_fp_fusion, False, canonicalize_gep,
                                     sched4reg=opt.sched4reg,
                                     codegen_opt_level=opt.dials.get("llvm-codegen-opt-level", 3))
@@ -698,25 +830,29 @@ class CUDABackend(BaseBackend):
             fmad = [] if opt.enable_fp_fusion else ["--fmad=false"]
             arch = sm_arch_from_capability(capability)
 
-            # Disable ptxas optimizations if requested
-            disable_opt = ['--opt-level', '0'] if knobs.nvidia.disable_ptxas_opt else []
+            # Leave unspecified settings to ptxas. Extra options follow the dials.
+            dials = opt.dials
+            sanitize = any(is_enabled(opt, mode) for mode in ("consan", "fpsan"))
+            tuning = _ptxas_flags(dials, allow_opt=not knobs.nvidia.disable_ptxas_opt and not sanitize)
 
             # Accept more ptxas options if provided
-            ptxas_dial = opt.dials.get("ptxas-options")
-            ptx_options = opt.ptx_options if ptxas_dial is None or not isinstance(ptxas_dial, str) else ptxas_dial
+            ptxas_dial = dials.get("ptxas-options")
+            ptx_options = ptxas_dial if isinstance(ptxas_dial, str) else opt.ptx_options
             ptx_extra_options = ptx_options.split(" ") if ptx_options else []
 
             # -Ofc mid miscompiles some large ConSan kernels into invalid global
             # accesses; -O1 keeps compile time reasonable without that ptxas bug.
-            if (not knobs.nvidia.disable_ptxas_opt and any(is_enabled(opt, mode) for mode in ["consan", "fpsan"])):
+            if knobs.nvidia.disable_ptxas_opt:
+                tuning += ["--opt-level", "0"]
+            elif sanitize:
                 ptx_extra_options += ["--opt-level", "1"]
 
             # Add --regAllocOptLevel=2 to work around ptxas 13.x bug
-            reg_alloc_level = opt.dials.get("ptxas-reg-alloc-opt-level", 2)
+            reg_alloc_level = dials.get("ptxas-reg-alloc-opt-level", 2)
             reg_alloc = [f'--regAllocOptLevel={reg_alloc_level}']
 
             ptxas_cmd = [
-                ptxas, *debug_info, *fmad, '-v', *disable_opt, *reg_alloc, *ptx_extra_options, f'--gpu-name={arch}',
+                ptxas, *debug_info, *fmad, '-v', *tuning, *reg_alloc, *ptx_extra_options, f'--gpu-name={arch}',
                 fsrc.name, '-o', fbin
             ]
             try:
