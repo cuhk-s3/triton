@@ -40,6 +40,16 @@ Triton API
    python-api/triton-semantics
 
 
+AutoDial
+--------
+
+.. toctree::
+   :maxdepth: 1
+   :caption: AutoDial
+
+   autodial/autodial
+
+
 Gluon
 -----
 
