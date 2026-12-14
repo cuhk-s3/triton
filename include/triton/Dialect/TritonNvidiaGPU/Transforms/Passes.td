@@ -32,6 +32,11 @@ def TritonNvidiaGPUAssignCGALayoutsPass : Pass<"triton-nvidia-gpu-assign-cga-lay
     operations.
   }];
 
+  let options = [
+    Option<"preferredMChunkSize", "preferred-m-chunk-size", "int", "128",
+           "Starting M chunk size for dot CTA splitting (64 or 128)">
+  ];
+
   let dependentDialects = [
     "mlir::triton::gpu::TritonGPUDialect",
     "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect"
