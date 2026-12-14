@@ -38,6 +38,10 @@ toolchain versions when reproducing a result.
    Unreleased,"LLVM previously added no kernel size preference. llvm-size-level now permits optsize and minsize attributes with 0 retaining the old behavior.","Recheck cubin size, kernel runtime and output at a fixed LLVM optimization level, including kernels using linked libraries."
    Unreleased,"Gluon previously always ran dead loop argument elimination and registered arithmetic and shape canonicalizations. Both frontend calls now honor three switches that default to true.","Recheck Gluon loops, elementwise arithmetic, shape changes and ConSan cleanup."
    Unreleased,"Select/if combination formerly always simplified branch uses and merged eligible tensor selects. Both steps now have independent switches defaulting to true.","Recheck nested uses and multi-result branches in Triton and Gluon, including presets disabling individual calls."
+   Unreleased,"TTGIR formerly used a fixed conflict heuristic. layout-conflict-policy keeps it by default and adds last and min-conversions.","Recheck multi-input elementwise kernels, memory layouts, conversion placement and runtime at fixed launch settings."
+   Unreleased,"Layout policies previously selected all conflicts together. Optional layout-trace and layout-choices now expose individual decisions and replay per-pass prefixes.","Recheck cached traces, specialization, candidate identities, outputs and binary diversity before reusing layout presets."
+   Unreleased,"Removed layout-conflict-policy (default, last and min-conversions). Unspecified decisions follow the original compiler heuristic.","Replace old presets with explicit layout-choices and recheck traces and compiled code."
+   Unreleased,"layout-choices now takes a sparse dictionary keyed by pass.decision instead of lists. Tracing exposes metadata.layout_space. Removed the backend layout_search helpers.","Migrate saved rows and external enumeration code. Recheck candidate identities and replay after changing an earlier pass."
 
 Reading the tables
 ------------------
@@ -58,6 +62,15 @@ control existing pass calls. Nested passes and sanitizer cleanup remain
 unchanged. ``_add_canonicalizer`` controls common
 canonicalization passes in TTIR, TTGIR and LLIR. The last two dials affect
 hardware-dependent layouts. Check loads and stores when reviewing those layouts.
+
+See :doc:`layout-search-space` for discovery, replay and measured coverage.
+In ordinary CUDA TTGIR lowering, ``layout-trace`` records decisions and
+``layout-choices`` supplies sparse overrides and enables tracing.
+``LayoutPropagation::applyLayoutChoices`` accepts only propagated blocked
+layouts with identical CTA distribution at pure, single-result elementwise
+operations outside layout anchors. Omitted choices, Gluon and sanitizer
+cleanup retain the original behavior. Numerical policy is unchanged.
+Verify outputs and final code before automatic exploration.
 
 The nine switches following ``llir-cse`` control individual calls.
 Both the parent and the call must be enabled. ``_add_loop_aware_cse``
@@ -169,6 +182,8 @@ and compilation cost across nested loops. Start with small factors manually.
    canonicalizer-max-iterations,_add_canonicalizer,Positive int64,10,5 / 10,Yes
    canonicalizer-max-rewrites,_add_canonicalizer,Positive int64 per iteration or -1 for unlimited,-1,Keep default,No
    canonicalizer-cse-between-iterations,_add_canonicalizer,bool,False,Both,Yes
+   layout-trace,TTGIR make_ttgir,bool,False,Both,No
+   layout-choices,TTGIR applyLayoutChoices,dictionary from pass.decision to candidate index,Omitted,Discovered indices,No
    descriptor-vector-width-bits,TTGIR descriptors,int 64 / 128,128,Keep default,No
    cga-preferred-m-chunk-size,TTGIR multi-CTA,int 64 / 128,128,Keep default,No
 

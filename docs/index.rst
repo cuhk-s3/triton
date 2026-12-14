@@ -48,6 +48,7 @@ AutoDial
    :caption: AutoDial
 
    autodial/autodial
+   autodial/layout-search-space
 
 
 Gluon
