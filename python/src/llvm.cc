@@ -199,9 +199,10 @@ void installTritonDAGScheduler() {
       ->setInitialValue(createTritonDAGScheduler);
 }
 
-std::unique_ptr<TargetMachine>
-createTargetMachine(llvm::Module *module, std::string proc,
-                    bool enable_fp_fusion, const std::string &features) {
+std::unique_ptr<TargetMachine> createTargetMachine(
+    llvm::Module *module, std::string proc, bool enable_fp_fusion,
+    const std::string &features,
+    llvm::CodeGenOptLevel level = llvm::CodeGenOptLevel::Aggressive) {
   std::string error;
   auto target =
       llvm::TargetRegistry::lookupTarget(module->getTargetTriple(), error);
@@ -215,8 +216,7 @@ createTargetMachine(llvm::Module *module, std::string proc,
   std::unique_ptr<llvm::TargetMachine> machine{target->createTargetMachine(
       module->getTargetTriple(), proc, features, opt, llvm::Reloc::PIC_,
       std::nullopt,
-      disableLLVMOpt ? llvm::CodeGenOptLevel::None
-                     : llvm::CodeGenOptLevel::Aggressive)};
+      disableLLVMOpt ? llvm::CodeGenOptLevel::None : level)};
   return machine;
 }
 
@@ -302,7 +302,8 @@ translateLLVMIRToMIR(llvm::Module &module, const std::string &triple,
 std::string translateLLVMIRToASM(
     llvm::Module &module, const std::string &triple, const std::string &proc,
     const std::string &features, const std::vector<std::string> &flags,
-    bool enable_fp_fusion, bool isObject, bool canonicalizeGEP) {
+    bool enable_fp_fusion, bool isObject, bool canonicalizeGEP,
+    llvm::CodeGenOptLevel level) {
   using namespace mlir;
 
   LLVMOptionSettings options;
@@ -316,7 +317,8 @@ std::string translateLLVMIRToASM(
   // Set up target information before inlining so target-specific inline
   // compatibility checks use the backend's TTI.
   module.setTargetTriple(Triple(triple));
-  auto machine = createTargetMachine(&module, proc, enable_fp_fusion, features);
+  auto machine =
+      createTargetMachine(&module, proc, enable_fp_fusion, features, level);
   module.setDataLayout(machine->createDataLayout());
 
   // inline everything
@@ -797,7 +799,10 @@ void init_triton_llvm(py::module_ &m) {
       [](std::string llvmIR, std::string triple, std::string proc,
          std::string features, std::vector<std::string> flags,
          bool enable_fp_fusion, bool isObject, bool canonicalizeGEP,
-         bool sched4reg) -> py::object {
+         bool sched4reg, int codegenOptLevel) -> py::object {
+        auto level = llvm::CodeGenOpt::getLevel(codegenOptLevel);
+        if (!level)
+          throw py::value_error("codegen_opt_level must be between 0 and 3");
         std::string obj;
         {
           // when allow_threads goes out of scope, gil will be released
@@ -816,9 +821,9 @@ void init_triton_llvm(py::module_ &m) {
                 "failed to parse IR: " + error.getMessage() +
                 "lineno: " + std::to_string(error.getLineNo()));
           }
-          obj =
-              translateLLVMIRToASM(*module, triple, proc, features, flags,
-                                   enable_fp_fusion, isObject, canonicalizeGEP);
+          obj = translateLLVMIRToASM(*module, triple, proc, features, flags,
+                                     enable_fp_fusion, isObject,
+                                     canonicalizeGEP, *level);
         }
         if (isObject)
           return py::object(py::bytes(obj.c_str(), obj.size()));
@@ -828,7 +833,7 @@ void init_triton_llvm(py::module_ &m) {
       py::arg("llvm_ir"), py::arg("triple"), py::arg("proc"),
       py::arg("features"), py::arg("flags"), py::arg("enable_fp_fusion"),
       py::arg("is_object"), py::arg("canonicalize_gep"),
-      py::arg("sched4reg") = false);
+      py::arg("sched4reg") = false, py::arg("codegen_opt_level") = 3);
 
   m.def("translate_to_mir",
         [](std::string llvmIR, std::string triple, std::string proc,
