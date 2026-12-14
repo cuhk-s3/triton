@@ -230,6 +230,9 @@ class CUDABackend(BaseBackend):
         llvm_opt_level = args.get("dials", {}).get("llvm-opt-level", 3)
         if type(llvm_opt_level) is not int or not 0 <= llvm_opt_level <= 3:
             raise ValueError('CUDA dial "llvm-opt-level" must be an integer from 0 to 3')
+        descriptor_vector_width_bits = args.get("dials", {}).get("descriptor-vector-width-bits", 128)
+        if type(descriptor_vector_width_bits) is not int or descriptor_vector_width_bits not in (64, 128):
+            raise ValueError('CUDA dial "descriptor-vector-width-bits" must be 64 or 128')
         capability = int(self._parse_arch(args["arch"]))
 
         if args.get("clc", False) and capability < 100:
@@ -316,7 +319,8 @@ class CUDABackend(BaseBackend):
         if opt.clc:
             nvidia.passes.ttnvgpuir.add_to_clc(pm)
         # optimize TTGIR
-        passes.ttgpuir.add_coalesce(pm)
+        descriptor_vector_width_bits = opt.dials.get("descriptor-vector-width-bits", 128)
+        passes.ttgpuir.add_coalesce(pm, descriptor_vector_width_bits)
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
         nvidia.passes.ttnvgpuir.add_assign_cga_layouts(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
@@ -350,7 +354,7 @@ class CUDABackend(BaseBackend):
             passes.ttgpuir.add_schedule_loops(pm)
             passes.ttgpuir.add_warp_specialize(pm, opt.num_stages)
             passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
-            passes.ttgpuir.add_optimize_partition_warps(pm)
+            passes.ttgpuir.add_optimize_partition_warps(pm, descriptor_vector_width_bits)
             passes.ttgpuir.add_combine_tensor_select_and_if(pm)
             # hoist again and allow hoisting out of if statements
             passes.ttgpuir.add_hoist_tmem_alloc(pm, True)

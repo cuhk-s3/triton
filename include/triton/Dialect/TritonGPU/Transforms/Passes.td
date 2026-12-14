@@ -159,6 +159,11 @@ def TritonGPUPartitionLoops : Pass<"tritongpu-partition-loops", "mlir::ModuleOp"
 def TritonGPUOptimizePartitionWarps : Pass<"tritongpu-optimize-partition-warps", "mlir::ModuleOp"> {
   let summary = "optimize the number of warps assigned to partitions";
 
+  let options = [
+    Option<"descriptorVectorWidthBits", "descriptor-vector-width-bits",
+           "int", "128", "Maximum descriptor layout vector width in bits">
+  ];
+
   let description = [{
     The `tritongpu-optimize-partition-warps` pass will analyze the partitions
     of `ttg.warp_specialize` ops and attempts to reduce the number of warps
@@ -254,6 +259,11 @@ def TritonGPUOptimizeDotOperands : Pass<"tritongpu-optimize-dot-operands", "mlir
 
 def TritonGPUCoalesce: Pass<"tritongpu-coalesce", "mlir::ModuleOp"> {
   let summary = "coalesce";
+
+  let options = [
+    Option<"descriptorVectorWidthBits", "descriptor-vector-width-bits",
+           "int", "128", "Maximum descriptor layout vector width in bits">
+  ];
 
   let description = [{
     The pass analyses loads/stores with type `tensor<tt.ptr<>>` and replaces
