@@ -24,25 +24,33 @@ namespace mlir::triton::gluon {
 
 namespace {
 struct Canonicalize : public gluon::impl::GluonCanonicalizeBase<Canonicalize> {
+  using GluonCanonicalizeBase::GluonCanonicalizeBase;
+
   void runOnOperation() override;
 };
 } // namespace
 
 void Canonicalize::runOnOperation() {
-  runDeadIterArgElimination(getOperation());
+  if (eliminateDeadIterArgs)
+    runDeadIterArgElimination(getOperation());
   MLIRContext *ctx = &getContext();
   RewritePatternSet patterns(&getContext());
 
-  // Populate `arith` and `scf` canonicalizers.
-  ctx->getLoadedDialect<arith::ArithDialect>()->getCanonicalizationPatterns(
-      patterns);
+  // Populate arithmetic and control flow canonicalizers.
+  if (canonicalizeArith) {
+    ctx->getLoadedDialect<arith::ArithDialect>()->getCanonicalizationPatterns(
+        patterns);
+  }
   ctx->getLoadedDialect<scf::SCFDialect>()->getCanonicalizationPatterns(
       patterns);
   ctx->getLoadedDialect<cf::ControlFlowDialect>()->getCanonicalizationPatterns(
       patterns);
-  for (mlir::RegisteredOperationName op : ctx->getRegisteredOperationsByDialect(
-           arith::ArithDialect::getDialectNamespace()))
-    op.getCanonicalizationPatterns(patterns, ctx);
+  if (canonicalizeArith) {
+    for (mlir::RegisteredOperationName op :
+         ctx->getRegisteredOperationsByDialect(
+             arith::ArithDialect::getDialectNamespace()))
+      op.getCanonicalizationPatterns(patterns, ctx);
+  }
   for (mlir::RegisteredOperationName op : ctx->getRegisteredOperationsByDialect(
            scf::SCFDialect::getDialectNamespace()))
     op.getCanonicalizationPatterns(patterns, ctx);
@@ -60,9 +68,11 @@ void Canonicalize::runOnOperation() {
   LoadOp::getCanonicalizationPatterns(patterns, ctx);
   StoreOp::getCanonicalizationPatterns(patterns, ctx);
   AtomicStoreOp::getCanonicalizationPatterns(patterns, ctx);
-  BroadcastOp::getCanonicalizationPatterns(patterns, ctx);
-  ExpandDimsOp::getCanonicalizationPatterns(patterns, ctx);
-  ReshapeOp::getCanonicalizationPatterns(patterns, ctx);
+  if (canonicalizeShapes) {
+    BroadcastOp::getCanonicalizationPatterns(patterns, ctx);
+    ExpandDimsOp::getCanonicalizationPatterns(patterns, ctx);
+    ReshapeOp::getCanonicalizationPatterns(patterns, ctx);
+  }
   IntToPtrOp::getCanonicalizationPatterns(patterns, ctx);
   ttg::WarpSpecializeOp::getCanonicalizationPatterns(patterns, ctx);
   ttg::WarpSpecializePartitionsOp::getCanonicalizationPatterns(patterns, ctx);

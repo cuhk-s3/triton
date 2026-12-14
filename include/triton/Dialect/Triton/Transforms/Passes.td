@@ -19,6 +19,15 @@ def TritonCombineOps : Pass</*cli-arg*/"triton-combine", /*Op*/"mlir::ModuleOp">
        => dot(x,y,splat(0))`
   }];
 
+  let options = [
+    Option<"combineSelectMaskedLoad", "combine-select-masked-load", "bool", "true",
+           "Fold a select into a masked load with the same condition">,
+    Option<"combineAddPtr", "combine-addptr", "bool", "true",
+           "Combine compatible nested pointer offsets">,
+    Option<"combineReshapeReduce", "combine-reshape-reduce", "bool", "true",
+           "Allow reordering 1D reshapes used only by reductions or histograms">
+  ];
+
   let dependentDialects = ["mlir::arith::ArithDialect"];
 }
 
@@ -31,6 +40,15 @@ def TritonReorderBroadcast : Pass</*cli-arg*/"triton-reorder-broadcast", /*Op*/"
     In the event of a match, the broadcast (or splat) operation is delayed
     and performed after the ElementWise operation.
   }];
+
+  let options = [
+    Option<"moveBroadcast", "move-broadcast", "bool", "true",
+           "Move compatible broadcasts after elementwise operations">,
+    Option<"moveSplat", "move-splat", "bool", "true",
+           "Move splats after elementwise operations">,
+    Option<"canonicalizeShapes", "canonicalize-shapes", "bool", "true",
+           "Include broadcast, expand_dims and reshape canonicalization patterns">
+  ];
 
   let dependentDialects = ["mlir::triton::TritonDialect"];
 }
@@ -49,9 +67,14 @@ def TritonRewriteTensorDescriptorToPointer : Pass</*cli-arg*/"triton-rewrite-ten
 def TritonLoopUnroll : Pass</*cli-arg*/"triton-loop-unroll", /*Op*/"mlir::ModuleOp"> {
   let summary = "Loop unroller";
   let description = [{
-    The pass unrolls a scf loop with tt.loop_unroll_factor attribute. The attribute specialises how many iterations
-    the loop should be unrolled.
+    Unroll scf.for loops according to tt.loop_unroll_factor. Loops without
+    this attribute use the default factor. A factor of one skips unrolling.
   }];
+
+  let options = [
+    Option<"defaultUnrollFactor", "default-unroll-factor", "int", "1",
+           "Unroll factor for loops without tt.loop_unroll_factor">
+  ];
 
   let dependentDialects = ["mlir::triton::TritonDialect"];
 }
@@ -60,10 +83,16 @@ def TritonLoopInvariantCodeMotion : Pass</*cli-arg*/"triton-licm", /*Op*/"mlir::
   let summary = "MLIR's LICM plus hoist load ops out of loops with masks.";
   let description = [{
     This pass uses MLIR's LICM pass as base. Additionally, it hoists load ops
-    out of loops that consists of pure/read-only ops. For scf.for loops, it
-    generates a trip-count check. For scf.while loops, it clones the condition
-    from the before body.
+    out of scf.for loops that consist of pure/read-only ops. It generates
+    a trip-count check to guard hoisted loads.
   }];
+
+  let options = [
+    Option<"hoistPure", "hoist-pure", "bool", "true",
+           "Hoist speculatable operations without memory effects">,
+    Option<"hoistLoads", "hoist-loads", "bool", "true",
+           "Hoist eligible invariant loads">
+  ];
 
   let dependentDialects = ["mlir::triton::TritonDialect"];
 }
@@ -77,6 +106,13 @@ def TritonLoopAwareCSE : Pass<"triton-loop-aware-cse", "mlir::ModuleOp"> {
     greedy algorithm, this pass can recursively eliminate loop iteration
     arguments and subcomputations that always have the same value.
   }];
+
+  let options = [
+    Option<"preCSE", "pre-cse", "bool", "true",
+           "Run ordinary CSE before comparing loop iteration arguments">,
+    Option<"postCSE", "post-cse", "bool", "true",
+           "Run ordinary CSE after merging loop iteration arguments">
+  ];
 }
 
 #endif

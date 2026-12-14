@@ -3,6 +3,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/CSE.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "triton/Dialect/Triton/Transforms/Passes.h"
 #include "llvm/ADT/EquivalenceClasses.h"
 
 using namespace mlir;
@@ -135,14 +136,16 @@ struct LoopAwareCSE
     // pointer equal.
     IRRewriter rewriter(&getContext());
     auto &domInfo = getAnalysis<DominanceInfo>();
-    eliminateCommonSubExpressions(rewriter, domInfo, getOperation());
+    if (preCSE)
+      eliminateCommonSubExpressions(rewriter, domInfo, getOperation());
 
     // CSE region iter args within loop bodies.
     getOperation().walk(loopCSE);
 
     // Now that equivalent iter args have been made pointer equal, run CSE again
     // to clean up the loop body.
-    eliminateCommonSubExpressions(rewriter, domInfo, getOperation());
+    if (postCSE)
+      eliminateCommonSubExpressions(rewriter, domInfo, getOperation());
 
     // Run the `scf.for` canonicalizer to clean up the loops (short-circuited
     // values, unused results, etc.).

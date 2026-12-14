@@ -64,12 +64,21 @@ void init_triton_passes_common(py::module_ &m) {
 void init_triton_passes_ttir(py::module_ &m) {
   using namespace mlir::triton;
   ADD_PASS_WRAPPER_0("add_combine", createTritonCombineOps);
+  ADD_PASS_OPTION_WRAPPER_3("add_combine", createTritonCombineOps, bool, bool,
+                            bool);
   ADD_PASS_WRAPPER_0("add_reorder_broadcast", createTritonReorderBroadcast);
+  ADD_PASS_OPTION_WRAPPER_3("add_reorder_broadcast",
+                            createTritonReorderBroadcast, bool, bool, bool);
   ADD_PASS_WRAPPER_0("add_rewrite_tensor_descriptor_to_pointer",
                      createTritonRewriteTensorDescriptorToPointer);
   ADD_PASS_WRAPPER_0("add_loop_unroll", createTritonLoopUnroll);
+  ADD_PASS_OPTION_WRAPPER_1("add_loop_unroll", createTritonLoopUnroll, int);
   ADD_PASS_WRAPPER_0("add_triton_licm", createTritonLoopInvariantCodeMotion);
+  ADD_PASS_OPTION_WRAPPER_2("add_triton_licm",
+                            createTritonLoopInvariantCodeMotion, bool, bool);
   ADD_PASS_WRAPPER_0("add_loop_aware_cse", createTritonLoopAwareCSE);
+  ADD_PASS_OPTION_WRAPPER_2("add_loop_aware_cse", createTritonLoopAwareCSE,
+                            bool, bool);
   ADD_PASS_OPTION_WRAPPER_4("add_convert_to_ttgpuir",
                             createConvertTritonToTritonGPU, const std::string &,
                             int, int, int);
@@ -113,6 +122,9 @@ void init_triton_passes_ttgpuir(py::module_ &m) {
                      createTritonGPUGlobalScratchAllocationPass);
   ADD_PASS_WRAPPER_0("add_combine_tensor_select_and_if",
                      createTritonGPUCombineTensorSelectAndIf);
+  ADD_PASS_OPTION_WRAPPER_2("add_combine_tensor_select_and_if",
+                            createTritonGPUCombineTensorSelectAndIf, bool,
+                            bool);
   ADD_PASS_WRAPPER_0("add_optimize_accumulator_init",
                      createTritonGPUOptimizeAccumulatorInit);
   ADD_PASS_WRAPPER_0("add_fuse_nested_loops", createTritonGPUFuseNestedLoops);
@@ -191,6 +203,8 @@ void init_gluon_passes(py::module_ &m) {
   ADD_PASS_WRAPPER_0("add_resolve_auto_encodings",
                      gluon::createGluonResolveAutoEncodingsPass);
   ADD_PASS_WRAPPER_0("add_canonicalizer", gluon::createGluonCanonicalize);
+  ADD_PASS_OPTION_WRAPPER_3("add_canonicalizer", gluon::createGluonCanonicalize,
+                            bool, bool, bool);
   ADD_PASS_WRAPPER_0("add_inliner", gluon::createGluonInline);
   ADD_PASS_WRAPPER_0("add_infer_coalesced_encodings",
                      gluon::createGluonInferCoalescedEncodingsPass);

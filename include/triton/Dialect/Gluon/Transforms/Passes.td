@@ -24,6 +24,14 @@ def GluonCanonicalize: Pass<"gluon-canonicalize"> {
     The `gluon-canonicalize` pass applies a reduced set of simplification
     and canonicalization patterns to the module.
   }];
+  let options = [
+    Option<"eliminateDeadIterArgs", "eliminate-dead-iter-args", "bool", "true",
+           "Run liveness-based dead loop argument elimination">,
+    Option<"canonicalizeArith", "canonicalize-arith", "bool", "true",
+           "Register arithmetic dialect and operation canonicalizations">,
+    Option<"canonicalizeShapes", "canonicalize-shapes", "bool", "true",
+           "Register broadcast, expand_dims and reshape canonicalizations">
+  ];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
     "mlir::cf::ControlFlowDialect",

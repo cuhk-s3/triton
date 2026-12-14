@@ -19,10 +19,15 @@ from pathlib import Path
 
 instrument = functools.partial(_instrument, backend="nvidia")
 
-
 _PTXAS_OPTIONS = (
-    "register-usage-level", "allow-expensive-optimizations",
-    "def-load-cache", "def-store-cache", "force-load-cache", "force-store-cache",
+    "register-usage-level",
+    "allow-expensive-optimizations",
+    "split-compile",
+    "position-independent-code",
+    "def-load-cache",
+    "def-store-cache",
+    "force-load-cache",
+    "force-store-cache",
 )
 
 
@@ -37,16 +42,35 @@ def _ptxas_flags(dials, *, allow_opt):
             flags.append(f"--opt-level={dials['ptxas-opt-level']}")
         if "ptxas-fast-compile" in dials:
             flags.append(f"--Ofast-compile={dials['ptxas-fast-compile']}")
-    flags.extend(_format_flag(f"--{name}", dials[f"ptxas-{name}"])
-                 for name in _PTXAS_OPTIONS if f"ptxas-{name}" in dials)
-    if dials.get("ptxas-disable-optimizer-constants", False):
-        flags.append("--disable-optimizer-constants")
+    flags.extend(
+        _format_flag(f"--{name}", dials[f"ptxas-{name}"]) for name in _PTXAS_OPTIONS if f"ptxas-{name}" in dials)
+    for name in ("disable-optimizer-constants", "dont-merge-basicblocks", "return-at-end"):
+        if dials.get(f"ptxas-{name}", False):
+            flags.append(f"--{name}")
     return flags
 
 
-def _add_optional_pass(pm, dials, name, add_pass):
-    if dials.get(name, True):
+def _add_optional_pass(pm, dials, name, add_pass, site=None):
+    if dials.get(name, True) and (site is None or dials.get(site, True)):
         add_pass(pm)
+
+
+def _add_combine_tensor_select_and_if(pm, dials, site):
+    if dials.get("combine-tensor-select-and-if", True) and dials.get(site, True):
+        passes.ttgpuir.add_combine_tensor_select_and_if(pm, dials.get("select-if-simplify-branch-uses", True),
+                                                        dials.get("select-if-merge-tensor-selects", True))
+
+
+def _add_triton_licm(pm, dials):
+    if dials.get("triton-licm", True):
+        passes.ttir.add_triton_licm(pm, dials.get("triton-licm-hoist-pure", True),
+                                    dials.get("triton-licm-hoist-loads", True))
+
+
+def _add_loop_aware_cse(pm, dials, site):
+    if dials.get("loop-aware-cse", True) and dials.get(site, True):
+        passes.ttir.add_loop_aware_cse(pm, dials.get("loop-aware-cse-pre", True),
+                                       dials.get("loop-aware-cse-post", True))
 
 
 def _add_canonicalizer(pm, dials):
@@ -298,6 +322,9 @@ class CUDABackend(BaseBackend):
             # Instrumentation can require more registers than the user-specified limit.
             args["maxnreg"] = None
         dials = args.get("dials", {})
+        size_level = dials.get("llvm-size-level", 0)
+        if type(size_level) is not int or not 0 <= size_level <= 2:
+            raise ValueError('CUDA dial "llvm-size-level" must be an integer from 0 to 2')
         for name in ("llvm-opt-level", "llvm-codegen-opt-level"):
             if name in dials and (type(dials[name]) is not int or not 0 <= dials[name] <= 3):
                 raise ValueError(f'CUDA dial "{name}" must be an integer from 0 to 3')
@@ -376,11 +403,18 @@ class CUDABackend(BaseBackend):
         if capability // 10 < 9:
             passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
         _add_canonicalizer(pm, opt.dials)
-        passes.ttir.add_combine(pm)
-        add_if_enabled("reorder-broadcast", passes.ttir.add_reorder_broadcast)
+        passes.ttir.add_combine(pm, opt.dials.get("combine-select-masked-load", True),
+                                opt.dials.get("combine-addptr", True), opt.dials.get("combine-reshape-reduce", True))
+        if opt.dials.get("reorder-broadcast", True):
+            passes.ttir.add_reorder_broadcast(pm, opt.dials.get("reorder-broadcast-move-broadcast", True),
+                                              opt.dials.get("reorder-broadcast-move-splat", True),
+                                              opt.dials.get("reorder-broadcast-canonicalize-shapes", True))
         add_if_enabled("ttir-cse", passes.common.add_cse)
         passes.common.add_symbol_dce(pm)
-        passes.ttir.add_loop_unroll(pm)
+        factor = opt.dials.get("ttir-default-unroll-factor", 1)
+        if type(factor) is not int or not 1 <= factor < 2**31:
+            raise ValueError('CUDA dial "ttir-default-unroll-factor" must be a positive int32')
+        passes.ttir.add_loop_unroll(pm, factor)
         pm.run(mod, 'make_ttir')
         return mod
 
@@ -412,13 +446,13 @@ class CUDABackend(BaseBackend):
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
         nvidia.passes.ttnvgpuir.add_optimize_descriptor_encoding(pm)
-        add_if_enabled("loop-aware-cse", passes.ttir.add_loop_aware_cse)
+        _add_loop_aware_cse(pm, opt.dials, "ttgir-loop-aware-cse-early")
         if capability // 10 in [8, 9]:
             passes.ttgpuir.add_fuse_nested_loops(pm)
             passes.common.add_canonicalizer(pm)
-            add_if_enabled("triton-licm", passes.ttir.add_triton_licm)
+            _add_triton_licm(pm, opt.dials)
             passes.common.add_canonicalizer(pm)
-            add_if_enabled("combine-tensor-select-and-if", passes.ttgpuir.add_combine_tensor_select_and_if)
+            _add_combine_tensor_select_and_if(pm, opt.dials, "ttgir-combine-tensor-select-and-if")
             nvidia.passes.hopper.add_hopper_warpspec(pm, opt.num_stages, dump_enabled)
             passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
             passes.ttgpuir.add_schedule_loops(pm)
@@ -426,7 +460,7 @@ class CUDABackend(BaseBackend):
         elif capability // 10 >= 10:
             passes.ttgpuir.add_fuse_nested_loops(pm)
             passes.common.add_canonicalizer(pm)
-            add_if_enabled("triton-licm", passes.ttir.add_triton_licm)
+            _add_triton_licm(pm, opt.dials)
             passes.ttgpuir.add_optimize_accumulator_init(pm)
             passes.ttgpuir.add_hoist_tmem_alloc(pm, False)
             nvidia.passes.ttnvgpuir.add_promote_lhs_to_tmem(pm)
@@ -435,14 +469,14 @@ class CUDABackend(BaseBackend):
             passes.ttgpuir.add_warp_specialize(pm, opt.num_stages)
             passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
             passes.ttgpuir.add_optimize_partition_warps(pm, descriptor_vector_width_bits)
-            add_if_enabled("combine-tensor-select-and-if", passes.ttgpuir.add_combine_tensor_select_and_if)
+            _add_combine_tensor_select_and_if(pm, opt.dials, "ttgir-combine-tensor-select-and-if")
             # hoist again and allow hoisting out of if statements
             passes.ttgpuir.add_hoist_tmem_alloc(pm, True)
             nvidia.passes.ttnvgpuir.add_remove_tmem_tokens(pm)
         else:
-            add_if_enabled("triton-licm", passes.ttir.add_triton_licm)
+            _add_triton_licm(pm, opt.dials)
         _add_canonicalizer(pm, opt.dials)
-        add_if_enabled("loop-aware-cse", passes.ttir.add_loop_aware_cse)
+        _add_loop_aware_cse(pm, opt.dials, "ttgir-loop-aware-cse-middle")
         if capability // 10 == 8:
             passes.ttgpuir.add_prefetch(pm)
         passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
@@ -457,7 +491,7 @@ class CUDABackend(BaseBackend):
         nvidia.passes.ttnvgpuir.add_interleave_tmem(pm)
         passes.ttgpuir.add_reduce_data_duplication(pm)
         add_if_enabled("reorder-instructions", passes.ttgpuir.add_reorder_instructions)
-        add_if_enabled("loop-aware-cse", passes.ttir.add_loop_aware_cse)
+        _add_loop_aware_cse(pm, opt.dials, "ttgir-loop-aware-cse-late")
         passes.common.add_symbol_dce(pm)
         nvidia.passes.ttnvgpuir.add_fence_insertion(pm, capability)
         nvidia.passes.ttnvgpuir.add_lower_mma(pm)
@@ -485,11 +519,14 @@ class CUDABackend(BaseBackend):
         passes.gluon.add_infer_coalesced_encodings(pm)
         passes.gluon.add_resolve_auto_encodings(pm)
         nvidia.passes.ttnvgpuir.add_tma_lowering(pm)
-        passes.gluon.add_canonicalizer(pm)
+        cleanup = (options.dials.get("gluon-eliminate-dead-iter-args",
+                                     True), options.dials.get("gluon-canonicalize-arith", True),
+                   options.dials.get("gluon-canonicalize-shapes", True))
+        passes.gluon.add_canonicalizer(pm, *cleanup)
         add_if_enabled("ttgir-sccp", passes.common.add_sccp)
-        add_if_enabled("loop-aware-cse", passes.ttir.add_loop_aware_cse)
-        passes.gluon.add_canonicalizer(pm)
-        add_if_enabled("combine-tensor-select-and-if", passes.ttgpuir.add_combine_tensor_select_and_if)
+        _add_loop_aware_cse(pm, options.dials, "gluon-loop-aware-cse")
+        passes.gluon.add_canonicalizer(pm, *cleanup)
+        _add_combine_tensor_select_and_if(pm, options.dials, "gluon-combine-tensor-select-and-if")
         passes.common.add_symbol_dce(pm)
         nvidia.passes.ttnvgpuir.add_check_matmul_two_cta(pm)
 
@@ -517,7 +554,7 @@ class CUDABackend(BaseBackend):
             # GSan introduces layout conversions, so it must run before shared-memory allocation.
             passes.ttgpuir.add_global_sanitizer(pm)
 
-        add_if_enabled("combine-tensor-select-and-if", passes.ttgpuir.add_combine_tensor_select_and_if)
+        _add_combine_tensor_select_and_if(pm, options.dials, "llir-combine-tensor-select-and-if")
         passes.ttgpuir.add_allocate_warp_groups(pm, is_enabled(options, "consan"))
         passes.convert.add_scf_to_cf(pm)
         passes.gluon.add_inliner(pm)
@@ -542,13 +579,13 @@ class CUDABackend(BaseBackend):
         if options.min_shared_mem is not None:
             nvidia.passes.ttgpuir.add_set_minimum_shared_memory(pm, options.min_shared_mem)
         passes.ttgpuir.add_canonicalize_llvm_ir(pm)
-        add_if_enabled("llir-cse", passes.common.add_cse)
+        add_if_enabled("llir-cse", passes.common.add_cse, "llir-cse-early")
         # Lower Proton segment values before warp specialization captures partition operands.
         instrument(pm, point="llvmir-to-llvm", context=mod.context)
         nvidia.passes.ttnvgpuir.add_warp_specialize_to_llvm(pm)
         nvidia.passes.ttnvgpuir.add_nvgpu_to_llvm(pm)
         _add_canonicalizer(pm, options.dials)
-        add_if_enabled("llir-cse", passes.common.add_cse)
+        add_if_enabled("llir-cse", passes.common.add_cse, "llir-cse-late")
         passes.common.add_symbol_dce(pm)
         passes.convert.add_nvvm_to_llvm(pm)
 
@@ -621,6 +658,11 @@ class CUDABackend(BaseBackend):
             loop_unrolling=options.dials.get("llvm-loop-unrolling", True),
             loop_interleaving=options.dials.get("llvm-loop-interleaving", True),
             loop_vectorization=options.dials.get("llvm-loop-vectorization", True),
+            loop_interchange=options.dials.get("llvm-loop-interchange"),
+            loop_fusion=options.dials.get("llvm-loop-fusion"),
+            merge_functions=options.dials.get("llvm-merge-functions"),
+            inliner_threshold=options.dials.get("llvm-inliner-threshold"),
+            size_level=options.dials.get("llvm-size-level", 0),
             break_struct_phi=options.dials.get("llvm-break-struct-phi", True),
             **tuning,
         )
@@ -658,10 +700,16 @@ class CUDABackend(BaseBackend):
         proc = sm_arch_from_capability(cap_llvm)
         features = get_features(opt, cap_llvm)
         flags = get_llvm_flags(opt)
-        canonicalize_gep = is_enabled(opt, "fpsan") or opt.dials.get("llvm-canonicalize-gep", False)
+        # FPSan relies on the original GEP cleanup sequence.
+        fpsan = is_enabled(opt, "fpsan")
+        canonicalize_gep = fpsan or opt.dials.get("llvm-canonicalize-gep", False)
+        cleanup = opt.dials if canonicalize_gep and not fpsan else {}
         ret = llvm.translate_to_asm(src, triple, proc, features, flags, opt.enable_fp_fusion, False, canonicalize_gep,
                                     sched4reg=opt.sched4reg,
-                                    codegen_opt_level=opt.dials.get("llvm-codegen-opt-level", 3))
+                                    codegen_opt_level=opt.dials.get("llvm-codegen-opt-level",
+                                                                    3), lower_gep=cleanup.get("llvm-gep-lower", False),
+                                    early_cse=cleanup.get("llvm-gep-early-cse", True),
+                                    early_cse_memory_ssa=cleanup.get("llvm-gep-early-cse-memory-ssa", False))
         # Find kernel names (there should only be one)
         names = re.findall(r".visible .entry ([a-zA-Z_][a-zA-Z0-9_]*)", ret)
         assert len(names) == 1
