@@ -351,6 +351,13 @@ def TritonGPUCombineTensorSelectAndIf: Pass<"tritongpu-combine-tensor-select-and
                     "this pass combines the select into the if instruction, making the select operands returned by the "
                     "then/else yields.";
 
+  let options = [
+    Option<"simplifyBranchUses", "simplify-branch-uses", "bool", "true",
+           "Replace select uses inside matching if branches">,
+    Option<"mergeTensorSelects", "merge-tensor-selects", "bool", "true",
+           "Return eligible tensor selects as additional if results">
+  ];
+
   let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
                            "mlir::triton::TritonDialect"];
 }

@@ -22,18 +22,18 @@ namespace mlir::triton {
 class LoopUnrollPass : public impl::TritonLoopUnrollBase<LoopUnrollPass> {
 
   int getUnrollFactorOrDefault(scf::ForOp forOp) {
-    // Use the attribute attached to the loop if it exists otherwise set the
-    // factor to 1 to suppress the unrolling.
     if (auto factor =
             forOp->getAttrOfType<IntegerAttr>(loopUnrollFactorAttrName))
       return factor.getInt();
-    return 1;
+    return defaultUnrollFactor;
   }
 
   const char *loopUnrollFactorAttrName = "tt.loop_unroll_factor";
   const char *pipelineStagesAttrName = "tt.num_stages";
 
 public:
+  using TritonLoopUnrollBase::TritonLoopUnrollBase;
+
   void runOnOperation() override {
     LDBG("Loop unroll pass");
     SmallVector<scf::ForOp, 4> loops;

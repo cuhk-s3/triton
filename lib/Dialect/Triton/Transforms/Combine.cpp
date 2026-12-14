@@ -297,6 +297,8 @@ using CombineDotScaledAddFPattern =
 
 class CombineOpsPass : public impl::TritonCombineOpsBase<CombineOpsPass> {
 public:
+  using TritonCombineOpsBase::TritonCombineOpsBase;
+
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     RewritePatternSet patterns(context);
@@ -305,10 +307,13 @@ public:
     patterns.add<CombineDotAddIPattern>(context);
     patterns.add<CombineDotAddFPattern>(context);
     patterns.add<CombineDotScaledAddFPattern>(context);
-    patterns.add<CombineSelectMaskedLoadPattern>(context);
-    patterns.add<CombineAddPtrPattern>(context);
+    if (combineSelectMaskedLoad)
+      patterns.add<CombineSelectMaskedLoadPattern>(context);
+    if (combineAddPtr)
+      patterns.add<CombineAddPtrPattern>(context);
     patterns.add<CombineBroadcastMulReducePattern>(context);
-    patterns.add<CombineReshapeReducePatterns>(context);
+    if (combineReshapeReduce)
+      patterns.add<CombineReshapeReducePatterns>(context);
     patterns.add<RankedReduceDescriptorLoads>(context);
 
     if (applyPatternsGreedily(m, std::move(patterns)).failed())

@@ -67,9 +67,10 @@ static bool canMergeIntoIf(arith::SelectOp selectOp, scf::IfOp ifOp,
   if (!dom.dominates(selectOp.getOperation(), ifOp.getOperation())) {
     return false;
   }
-  // If needs to dominate all the select's users.
+  // An if result cannot be used inside its own branches. Such uses can
+  // remain when branch simplification is disabled.
   for (auto user : selectOp.getResult().getUsers()) {
-    if (!dom.dominates(ifOp, user)) {
+    if (!dom.properlyDominates(ifOp, user, /*enclosingOpOk=*/false)) {
       return false;
     }
   }
@@ -80,9 +81,15 @@ class CombineTensorSelectAndIfPass
     : public impl::TritonGPUCombineTensorSelectAndIfBase<
           CombineTensorSelectAndIfPass> {
 public:
+  using TritonGPUCombineTensorSelectAndIfBase::
+      TritonGPUCombineTensorSelectAndIfBase;
+
   void runOnOperation() override {
     ModuleOp m = getOperation();
-    canonicalizeSelectUsersInSCFIf(m);
+    if (simplifyBranchUses)
+      canonicalizeSelectUsersInSCFIf(m);
+    if (!mergeTensorSelects)
+      return;
 
     // Go over the arith.select ops, look if there is an if
     // with the same condition.

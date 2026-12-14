@@ -210,18 +210,22 @@ struct MoveBroadcastAfterElementwisePattern
 class ReorderBroadcastPass
     : public impl::TritonReorderBroadcastBase<ReorderBroadcastPass> {
 public:
+  using TritonReorderBroadcastBase::TritonReorderBroadcastBase;
+
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     RewritePatternSet patterns(context);
     ModuleOp m = getOperation();
 
-    BroadcastOp::getCanonicalizationPatterns(patterns, context);
-    ExpandDimsOp::getCanonicalizationPatterns(patterns, context);
-    ReshapeOp::getCanonicalizationPatterns(patterns, context);
-    // elementwise(broadcast(a)) => broadcast(elementwise(a))
-    patterns.add<MoveBroadcastAfterElementwisePattern>(context);
-    // elementwise(splat(a), splat(b), ...) => splat(elementwise(a, b, ...))
-    patterns.add<MoveSplatAfterElementwisePattern>(context);
+    if (canonicalizeShapes) {
+      BroadcastOp::getCanonicalizationPatterns(patterns, context);
+      ExpandDimsOp::getCanonicalizationPatterns(patterns, context);
+      ReshapeOp::getCanonicalizationPatterns(patterns, context);
+    }
+    if (moveBroadcast)
+      patterns.add<MoveBroadcastAfterElementwisePattern>(context);
+    if (moveSplat)
+      patterns.add<MoveSplatAfterElementwisePattern>(context);
 
     if (applyPatternsGreedily(m, std::move(patterns)).failed())
       signalPassFailure();

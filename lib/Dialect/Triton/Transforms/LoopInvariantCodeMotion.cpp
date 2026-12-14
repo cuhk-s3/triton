@@ -18,6 +18,10 @@ class LoopInvariantCodeMotionPass
     : public impl::TritonLoopInvariantCodeMotionBase<
           LoopInvariantCodeMotionPass> {
 
+public:
+  using TritonLoopInvariantCodeMotionBase::TritonLoopInvariantCodeMotionBase;
+
+private:
   DenseMap<LoopLikeOpInterface, bool> isLoopMemoryEffectFreeOrOnlyRead;
 
   bool isLICMDisabled(LoopLikeOpInterface loopLike) {
@@ -61,7 +65,9 @@ class LoopInvariantCodeMotionPass
           // shouldMoveOutOfRegion
           [&](Operation *op, Region *region) {
             if (!isa<LoadOp>(op))
-              return isSpeculatable(op) && isMemoryEffectFree(op);
+              return hoistPure && isSpeculatable(op) && isMemoryEffectFree(op);
+            if (!hoistLoads)
+              return false;
             if (!isLoopMemoryEffectFreeOrOnlyRead.contains(loopLike))
               isLoopMemoryEffectFreeOrOnlyRead[loopLike] =
                   isMemoryEffectFreeOrOnlyRead(loopLike);
