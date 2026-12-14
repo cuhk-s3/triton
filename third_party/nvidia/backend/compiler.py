@@ -235,9 +235,10 @@ class CUDABackend(BaseBackend):
         if args.get("instrumentation_mode", ""):
             # Instrumentation can require more registers than the user-specified limit.
             args["maxnreg"] = None
-        llvm_opt_level = args.get("dials", {}).get("llvm-opt-level", 3)
-        if type(llvm_opt_level) is not int or not 0 <= llvm_opt_level <= 3:
-            raise ValueError('CUDA dial "llvm-opt-level" must be an integer from 0 to 3')
+        for name, default in (("llvm-opt-level", 3), ("llvm-codegen-opt-level", 3)):
+            level = args.get("dials", {}).get(name, default)
+            if type(level) is not int or not 0 <= level <= 3:
+                raise ValueError(f'CUDA dial "{name}" must be an integer from 0 to 3')
         descriptor_vector_width_bits = args.get("dials", {}).get("descriptor-vector-width-bits", 128)
         if type(descriptor_vector_width_bits) is not int or descriptor_vector_width_bits not in (64, 128):
             raise ValueError('CUDA dial "descriptor-vector-width-bits" must be 64 or 128')
@@ -579,7 +580,8 @@ class CUDABackend(BaseBackend):
         flags = get_llvm_flags(opt)
         canonicalize_gep = is_enabled(opt, "fpsan")
         ret = llvm.translate_to_asm(src, triple, proc, features, flags, opt.enable_fp_fusion, False, canonicalize_gep,
-                                    sched4reg=opt.sched4reg)
+                                    sched4reg=opt.sched4reg,
+                                    codegen_opt_level=opt.dials.get("llvm-codegen-opt-level", 3))
         # Find kernel names (there should only be one)
         names = re.findall(r".visible .entry ([a-zA-Z_][a-zA-Z0-9_]*)", ret)
         assert len(names) == 1
