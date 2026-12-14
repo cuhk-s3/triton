@@ -1003,6 +1003,8 @@ def jit(
         On CUDA, "ptxas-options" takes precedence over "ptx_options".
         "llvm-opt-level" selects the LLVM IR optimization level (integer 0-3, default 3).
         "llvm-codegen-opt-level" selects the PTX code generation level (integer 0-3, default 3).
+        "ptxas-reg-alloc-opt-level" sets --regAllocOptLevel (integer 0-3, default 2).
+        An explicit --regAllocOptLevel in the extra ptxas options takes precedence.
     """
 
     def decorator(fn: T) -> JITFunction[T]:

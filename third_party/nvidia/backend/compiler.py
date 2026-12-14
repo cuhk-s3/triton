@@ -235,7 +235,8 @@ class CUDABackend(BaseBackend):
         if args.get("instrumentation_mode", ""):
             # Instrumentation can require more registers than the user-specified limit.
             args["maxnreg"] = None
-        for name, default in (("llvm-opt-level", 3), ("llvm-codegen-opt-level", 3)):
+        for name, default in (("llvm-opt-level", 3), ("llvm-codegen-opt-level", 3),
+                              ("ptxas-reg-alloc-opt-level", 2)):
             level = args.get("dials", {}).get(name, default)
             if type(level) is not int or not 0 <= level <= 3:
                 raise ValueError(f'CUDA dial "{name}" must be an integer from 0 to 3')
@@ -636,7 +637,8 @@ class CUDABackend(BaseBackend):
                 ptx_extra_options += ["--opt-level", "1"]
 
             # Add --regAllocOptLevel=2 to work around ptxas 13.x bug
-            reg_alloc = ['--regAllocOptLevel=2']
+            reg_alloc_level = opt.dials.get("ptxas-reg-alloc-opt-level", 2)
+            reg_alloc = [f'--regAllocOptLevel={reg_alloc_level}']
 
             ptxas_cmd = [
                 ptxas, *debug_info, *fmad, '-v', *disable_opt, *reg_alloc, *ptx_extra_options, f'--gpu-name={arch}',
