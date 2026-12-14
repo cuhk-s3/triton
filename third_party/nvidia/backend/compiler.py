@@ -233,6 +233,9 @@ class CUDABackend(BaseBackend):
         descriptor_vector_width_bits = args.get("dials", {}).get("descriptor-vector-width-bits", 128)
         if type(descriptor_vector_width_bits) is not int or descriptor_vector_width_bits not in (64, 128):
             raise ValueError('CUDA dial "descriptor-vector-width-bits" must be 64 or 128')
+        cga_preferred_m_chunk_size = args.get("dials", {}).get("cga-preferred-m-chunk-size", 128)
+        if type(cga_preferred_m_chunk_size) is not int or cga_preferred_m_chunk_size not in (64, 128):
+            raise ValueError('CUDA dial "cga-preferred-m-chunk-size" must be 64 or 128')
         capability = int(self._parse_arch(args["arch"]))
 
         if args.get("clc", False) and capability < 100:
@@ -322,7 +325,8 @@ class CUDABackend(BaseBackend):
         descriptor_vector_width_bits = opt.dials.get("descriptor-vector-width-bits", 128)
         passes.ttgpuir.add_coalesce(pm, descriptor_vector_width_bits)
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
-        nvidia.passes.ttnvgpuir.add_assign_cga_layouts(pm)
+        cga_preferred_m_chunk_size = opt.dials.get("cga-preferred-m-chunk-size", 128)
+        nvidia.passes.ttnvgpuir.add_assign_cga_layouts(pm, cga_preferred_m_chunk_size)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         nvidia.passes.ttnvgpuir.add_optimize_cta_locality(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
