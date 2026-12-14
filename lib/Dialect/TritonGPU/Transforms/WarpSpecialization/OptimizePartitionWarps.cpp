@@ -85,7 +85,8 @@ static void extractPartitionBody(OwningOpRef<ModuleOp> container,
 // Reset the layouts of operations in a region and re-run layout assignment.
 static LogicalResult relayoutWarps(ModuleAxisInfoAnalysis &axisInfo,
                                    Region *partition, int prevNumWarps,
-                                   int newNumWarps, RunPipelineFn runPipeline) {
+                                   int newNumWarps, int descriptorVectorWidthBits,
+                                   RunPipelineFn runPipeline) {
   OwningOpRef<ModuleOp> container =
       takeIntoFunction(axisInfo, partition, prevNumWarps);
 
@@ -124,7 +125,7 @@ static LogicalResult relayoutWarps(ModuleAxisInfoAnalysis &axisInfo,
   });
 
   pm.clear();
-  pm.addPass(createTritonGPUCoalesce());
+  pm.addPass(createTritonGPUCoalesce({descriptorVectorWidthBits}));
   pm.addPass(createTritonGPURemoveLayoutConversions());
   pm.addPass(createTritonGPUOptimizeThreadLocality());
   pm.addPass(createTritonGPUAccelerateMatmul());
@@ -152,6 +153,7 @@ static unsigned getTensorNumI32Regs(RankedTensorType ty) {
 
 static LogicalResult optimizePartitionNumWarps(ModuleAxisInfoAnalysis &axisInfo,
                                                WarpSpecializeOp wsOp,
+                                               int descriptorVectorWidthBits,
                                                RunPipelineFn runPipeline) {
   // Extremely rough estimate of the number of registers needed per partition.
   // For each partition, get the number of i32 registers used by the largest
@@ -266,7 +268,7 @@ static LogicalResult optimizePartitionNumWarps(ModuleAxisInfoAnalysis &axisInfo,
       continue;
     // We need to reassign layouts.
     if (failed(relayoutWarps(axisInfo, partition, prevNumWarps, newNumWarps,
-                             runPipeline)))
+                             descriptorVectorWidthBits, runPipeline)))
       return failure();
   }
   wsOp.setRequestedRegisters(estRegUsage);
@@ -312,7 +314,9 @@ void OptimizePartitionWarps::runOnOperation() {
   };
 
   for (auto wsOp : wsOps) {
-    if (failed(optimizePartitionNumWarps(axisInfo, wsOp, runPipelineFn))) {
+    if (failed(optimizePartitionNumWarps(axisInfo, wsOp,
+                                         descriptorVectorWidthBits,
+                                         runPipelineFn))) {
       return signalPassFailure();
     }
   }

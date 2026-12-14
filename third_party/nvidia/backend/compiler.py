@@ -233,6 +233,9 @@ class CUDABackend(BaseBackend):
         llvm_opt_level = args.get("dials", {}).get("llvm-opt-level", 3)
         if type(llvm_opt_level) is not int or not 0 <= llvm_opt_level <= 3:
             raise ValueError('CUDA dial "llvm-opt-level" must be an integer from 0 to 3')
+        descriptor_vector_width_bits = args.get("dials", {}).get("descriptor-vector-width-bits", 128)
+        if type(descriptor_vector_width_bits) is not int or descriptor_vector_width_bits not in (64, 128):
+            raise ValueError('CUDA dial "descriptor-vector-width-bits" must be 64 or 128')
         capability = int(self._parse_arch(args["arch"]))
 
         if args.get("clc", False) and capability < 100:
@@ -406,10 +409,53 @@ class CUDABackend(BaseBackend):
             from triton.language._ir import i32_attr
             mod.operation.attributes["ttg.maxnreg"] = i32_attr(opt.maxnreg, context=mod.context)
 
-        pm = PassManager(context=mod.context)
-        dump_enabled = enable_debug(pm, mod.context)
-        if "ttgir" in opt.pipeline:
-            pm.add(opt.pipeline["ttgir"])
+        pm = ir.pass_manager(mod.context)
+        dump_enabled = pm.enable_debug()
+        emuTF32 = (capability // 10 >= 8)
+        passes.ttir.add_convert_to_ttgpuir(pm, f"cuda:{capability}", opt.num_warps, 32, opt.num_ctas)
+        if opt.clc:
+            nvidia.passes.ttnvgpuir.add_to_clc(pm)
+        # optimize TTGIR
+        descriptor_vector_width_bits = opt.dials.get("descriptor-vector-width-bits", 128)
+        passes.ttgpuir.add_coalesce(pm, descriptor_vector_width_bits)
+        passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
+        nvidia.passes.ttnvgpuir.add_assign_cga_layouts(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm)
+        nvidia.passes.ttnvgpuir.add_optimize_cta_locality(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_optimize_thread_locality(pm)
+        passes.ttgpuir.add_accelerate_matmul(pm)
+        nvidia.passes.ttnvgpuir.add_check_matmul_two_cta(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
+        nvidia.passes.ttnvgpuir.add_optimize_descriptor_encoding(pm)
+        passes.ttir.add_loop_aware_cse(pm)
+        if capability // 10 in [8, 9]:
+            passes.ttgpuir.add_fuse_nested_loops(pm)
+            passes.common.add_canonicalizer(pm)
+            passes.ttir.add_triton_licm(pm)
+            passes.common.add_canonicalizer(pm)
+            passes.ttgpuir.add_combine_tensor_select_and_if(pm)
+            nvidia.passes.hopper.add_hopper_warpspec(pm, opt.num_stages, dump_enabled)
+            passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
+            passes.ttgpuir.add_schedule_loops(pm)
+            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
+        elif capability // 10 >= 10:
+            passes.ttgpuir.add_fuse_nested_loops(pm)
+            passes.common.add_canonicalizer(pm)
+            passes.ttir.add_triton_licm(pm)
+            passes.ttgpuir.add_optimize_accumulator_init(pm)
+            passes.ttgpuir.add_hoist_tmem_alloc(pm, False)
+            nvidia.passes.ttnvgpuir.add_promote_lhs_to_tmem(pm)
+            passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
+            passes.ttgpuir.add_schedule_loops(pm)
+            passes.ttgpuir.add_warp_specialize(pm, opt.num_stages)
+            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
+            passes.ttgpuir.add_optimize_partition_warps(pm, descriptor_vector_width_bits)
+            passes.ttgpuir.add_combine_tensor_select_and_if(pm)
+            # hoist again and allow hoisting out of if statements
+            passes.ttgpuir.add_hoist_tmem_alloc(pm, True)
+            nvidia.passes.ttnvgpuir.add_remove_tmem_tokens(pm)
         else:
             CUDABackend._build_ttgir_pipeline(pm, opt, capability, dump_enabled)
 
