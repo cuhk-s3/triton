@@ -751,7 +751,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
         # the type and the second parameter is the 'specialization' value.
         bound_args, specialization, options = binder(*args, **kwargs)
         if self._dials:
-            options["dials"] = self._dials
+            options.setdefault("dials", self._dials)
 
         # add a cache field to the kernel specializations for kernel specific
         # pass pipelines
@@ -1000,11 +1000,10 @@ def jit(
     :param fn: the function to be jit-compiled
     :type fn: Callable
     :param dials: JSON-compatible compiler configuration forwarded to compilation stages.
-        On CUDA, "ptxas-options" takes precedence over "ptx_options".
-        "llvm-opt-level" selects the LLVM IR optimization level (integer 0-3, default 3).
-        "llvm-codegen-opt-level" selects the PTX code generation level (integer 0-3, default 3).
-        "ptxas-reg-alloc-opt-level" sets --regAllocOptLevel (integer 0-3, default 2).
-        An explicit --regAllocOptLevel in the extra ptxas options takes precedence.
+        A launch-time dials dictionary replaces the decorator preset for that launch.
+        Pass dials={} to compile without the preset.
+        For example, kernel[grid](..., dials={"llvm-opt-level": 2}).
+        See the selected backend for supported options and defaults.
     """
 
     def decorator(fn: T) -> JITFunction[T]:

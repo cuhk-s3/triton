@@ -37,6 +37,25 @@ void init_triton_passes_common(py::module_ &m) {
   ADD_PASS_WRAPPER_0("add_symbol_dce", createSymbolDCEPass);
   ADD_PASS_WRAPPER_0("add_inliner", createInlinerPass);
   ADD_PASS_WRAPPER_0("add_canonicalizer", createCanonicalizerPass);
+  m.def("add_canonicalizer", [](PassManager &pm, bool topDown,
+                                const std::string &regionSimplify,
+                                int64_t maxIterations, int64_t maxRewrites,
+                                bool cseBetweenIterations) {
+    CanonicalizerPassOptions options;
+    options.topDownProcessingEnabled = topDown;
+    if (regionSimplify == "disabled")
+      options.regionSimplifyLevel = GreedySimplifyRegionLevel::Disabled;
+    else if (regionSimplify == "normal")
+      options.regionSimplifyLevel = GreedySimplifyRegionLevel::Normal;
+    else if (regionSimplify == "aggressive")
+      options.regionSimplifyLevel = GreedySimplifyRegionLevel::Aggressive;
+    else
+      throw py::value_error("invalid canonicalizer region simplification");
+    options.maxIterations = maxIterations;
+    options.maxNumRewrites = maxRewrites;
+    options.cseBetweenIterations = cseBetweenIterations;
+    pm.addPass(createCanonicalizerPass(std::move(options)));
+  });
   ADD_PASS_WRAPPER_0("add_cse", createCSEPass);
   ADD_PASS_WRAPPER_0("add_licm", createLoopInvariantCodeMotionPass);
   ADD_PASS_WRAPPER_0("print_ir", createPrintIRPass);
