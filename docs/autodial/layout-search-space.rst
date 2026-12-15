@@ -32,6 +32,29 @@ when many lead to identical code. Across passes the next candidate sets
 depend on earlier choices. Multiplying the dimensions of a single trace
 can therefore give an incorrect total.
 
+Select layouts by variable name
+-------------------------------
+
+Pass ``named_layouts`` to a CUDA JIT kernel or its ``warmup`` method.
+For example, select this propagated candidate for a unique eligible
+first-pass result named ``x``. Other decisions use the compiler defaults.
+
+.. code-block:: python
+
+   layout = {"size_per_thread": [1, 4], "threads_per_warp": [8, 4],
+             "warps_per_cta": [4, 1], "order": [1, 0]}
+   compiled = kernel[grid](*args, **meta, named_layouts={"x": layout})
+
+Omit ``cga_layout`` to inherit the common CTA distribution.
+Several variables can share the same layout dictionary.
+The compiler matches the MLIR name location recorded in ``variable`` in
+``metadata.layout_trace[0]``. Optimization can erase or duplicate source
+names. For a repeated name, use ``x#3`` to require both the name ``x``
+and first-pass decision ID 3. Missing or ambiguous decisions and unavailable candidates fail
+compilation. Later passes use normal conflict resolution. Named bindings
+enable tracing and cannot be combined with ``layout-choices``. Kernel
+parameters named ``named_layouts`` take precedence over the compiler keyword.
+
 Discover and replay
 -------------------
 
@@ -85,7 +108,7 @@ To migrate an old list of rows, use
 
 Each row numbers decisions across functions in module walk order and
 operations in IR preorder. Candidates follow propagation insertion order.
-Each record contains ``id``, ``function``, ``op``, ``shape``, ``candidates``,
+Each record contains ``id``, ``function``, ``variable``, ``op``, ``shape``, ``candidates``,
 ``default`` (index zero), ``choice`` and ``digest``. A candidate describes
 ``size_per_thread``, ``threads_per_warp``, ``warps_per_cta``, ``order`` and the
 printed ``cga_layout`` attribute. The SHA-256 digest covers the record

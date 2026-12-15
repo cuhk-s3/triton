@@ -42,6 +42,9 @@ toolchain versions when reproducing a result.
    Unreleased,"Layout policies previously selected all conflicts together. Optional layout-trace and layout-choices now expose individual decisions and replay per-pass prefixes.","Recheck cached traces, specialization, candidate identities, outputs and binary diversity before reusing layout presets."
    Unreleased,"Removed layout-conflict-policy (default, last and min-conversions). Unspecified decisions follow the original compiler heuristic.","Replace old presets with explicit layout-choices and recheck traces and compiled code."
    Unreleased,"layout-choices now takes a sparse dictionary keyed by pass.decision instead of lists. Tracing exposes metadata.layout_space. Removed the backend layout_search helpers.","Migrate saved rows and external enumeration code. Recheck candidate identities and replay after changing an earlier pass."
+   Unreleased,"Compiler annotations, preserved relocations and warnings for spills and local memory now have individual ptxas switches. Previously they required raw flags. All default to off.","Check duplicate raw flags, cubin metadata and presets using --warning-as-error."
+   Unreleased,"CUDA previously accepted only positional layout overrides. New JIT keywords choices and decisions select propagated layouts by variable name. Trace records now include variable.","Refresh saved digests and verify first-pass names and output on elementwise workloads."
+   Unreleased,"The draft choices and decisions keywords are replaced by named_layouts. Each variable now maps directly to its layout.","Inline each referenced layout in launch presets and recheck first-pass matches."
 
 Reading the tables
 ------------------
@@ -182,6 +185,7 @@ and compilation cost across nested loops. Start with small factors manually.
    canonicalizer-max-iterations,_add_canonicalizer,Positive int64,10,5 / 10,Yes
    canonicalizer-max-rewrites,_add_canonicalizer,Positive int64 per iteration or -1 for unlimited,-1,Keep default,No
    canonicalizer-cse-between-iterations,_add_canonicalizer,bool,False,Both,Yes
+   named_layouts,TTGIR applyLayoutChoices,CUDA keyword mapping first-pass variable names to blocked candidate dictionaries,Omitted,Matching propagated candidates only,No
    layout-trace,TTGIR make_ttgir,bool,False,Both,No
    layout-choices,TTGIR applyLayoutChoices,dictionary from pass.decision to candidate index,Omitted,Discovered indices,No
    descriptor-vector-width-bits,TTGIR descriptors,int 64 / 128,128,Keep default,No
@@ -270,6 +274,19 @@ numerical effect. ``ptxas-split-compile`` caps CPU threads for optimization
 merging consecutive blocks or optimizing the final return, respectively.
 Keep these four controls out of automatic searches pending broader review.
 
+For manual inspection, ``ptxas-compiler-annotations`` adds compiler metadata
+and ``ptxas-preserve-relocs`` retains variable relocations. The two
+``ptxas-warn-on-*`` switches request diagnostics for register spills and
+local memory use. Set ``TRITON_DUMP_PTXAS_LOG=1`` before compilation to see
+warnings on successful builds. These switches require assembler support
+and have no intended numerical effect.
+
+On ``0b5d72d731c252e6a0d22fda9ebe9e9e64b6b49f`` with these switches added,
+tutorial 01 on GB10 with ptxas 13.4.59 matched PyTorch exactly with the
+preset cleared, all switches off, each enabled separately and all enabled.
+The baseline and explicit off settings produced identical 10688-byte cubins.
+With annotations alone the cubin was 10872 bytes. Runtime was not measured.
+
 .. csv-table::
    :header: "Dial", "Stage or function", "Type and values", "Default", "Suggested values", "Auto"
 
@@ -286,6 +303,10 @@ Keep these four controls out of automatic searches pending broader review.
    ptxas-position-independent-code,_ptxas_flags,bool,Omitted,Default / False,No
    ptxas-dont-merge-basicblocks,_ptxas_flags,bool,False,Both,No
    ptxas-return-at-end,_ptxas_flags,bool,False,Both,No
+   ptxas-compiler-annotations,_ptxas_flags,bool,False,Both,No
+   ptxas-preserve-relocs,_ptxas_flags,bool,False,Both,No
+   ptxas-warn-on-spills,_ptxas_flags,bool,False,Both,No
+   ptxas-warn-on-local-memory-usage,_ptxas_flags,bool,False,Both,No
    ptxas-reg-alloc-opt-level,make_cubin,int --regAllocOptLevel,2,Keep default,No
    ptxas-options,make_cubin,str of space-separated flags,ptx_options,Review each flag,No
 
@@ -294,7 +315,7 @@ Scope of the unreleased changes
 
 The comparison with ``390588ff63677c6d1503dbcb37a07a0db7ad3320`` covers
 the CUDA backend, pass bindings and LLVM bindings. The tables retain all
-40 previous keys and add 37 manual controls. The count includes individual
+40 previous keys and add 43 manual controls. The count includes individual
 pass calls and dynamically constructed ptxas names. Each native option inside
 ``llvm-flags`` or ``ptxas-options`` does not count as another dial.
 

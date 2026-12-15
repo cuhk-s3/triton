@@ -22,6 +22,7 @@ namespace gpu {
 
 std::unique_ptr<Pass>
 createTracedLayoutPass(std::map<unsigned, unsigned> choices,
+                       std::map<std::string, std::string> namedLayouts,
                        std::shared_ptr<llvm::json::Array> decisions);
 
 /// Generate the code for registering passes.
