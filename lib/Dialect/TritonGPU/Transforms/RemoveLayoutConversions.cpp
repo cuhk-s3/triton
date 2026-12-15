@@ -80,8 +80,10 @@ public:
   void setEncoding(ValueRange values, LayoutInfo &info,
                    SmallVector<Value> &changed, Operation *op);
   // Resolve cases where a value has multiple layouts associated to it.
-  LogicalResult applyLayoutChoices(const std::map<unsigned, unsigned> &choices,
-                                   llvm::json::Array &decisions);
+  LogicalResult
+  applyLayoutChoices(const std::map<unsigned, unsigned> &choices,
+                     const std::map<std::string, std::string> &namedLayouts,
+                     llvm::json::Array &decisions);
   void resolveConflicts();
   // Rewrite the IR for the full module.
   void rewrite();
@@ -392,7 +394,9 @@ static llvm::json::Object describeLayout(Attribute attr) {
 
 // Record in IR order. Only explicit choices bypass normal conflict resolution.
 LogicalResult LayoutPropagation::applyLayoutChoices(
-    const std::map<unsigned, unsigned> &choices, llvm::json::Array &decisions) {
+    const std::map<unsigned, unsigned> &choices,
+    const std::map<std::string, std::string> &namedLayouts,
+    llvm::json::Array &decisions) {
   auto result =
       funcOp.walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
         if (op->getNumResults() != 1)
@@ -410,6 +414,8 @@ LogicalResult LayoutPropagation::applyLayoutChoices(
             }))
           return WalkResult::advance();
 
+        auto loc = dyn_cast<NameLoc>(op->getLoc());
+        std::string name = loc ? loc.getName().getValue().str() : "";
         size_t id = decisions.size();
         auto choice = choices.find(id);
         size_t index = choice == choices.end() ? 0 : choice->second;
@@ -422,7 +428,31 @@ LogicalResult LayoutPropagation::applyLayoutChoices(
         llvm::json::Array encodings;
         for (Attribute e : candidates)
           encodings.push_back(describeLayout(e));
+        auto named = namedLayouts.find(name);
+        if (named == namedLayouts.end() && !namedLayouts.empty())
+          named = namedLayouts.find(name + "#" + std::to_string(id));
+        if (named != namedLayouts.end()) {
+          auto spec = llvm::json::parse(named->second);
+          if (!spec) {
+            llvm::consumeError(spec.takeError());
+            op->emitError("invalid layout for ") << name;
+            return WalkResult::interrupt();
+          }
+          if (auto *obj = spec->getAsObject()) {
+            if (!obj->get("cga_layout"))
+              (*obj)["cga_layout"] =
+                  *encodings.front().getAsObject()->get("cga_layout");
+          }
+          auto match = llvm::find(encodings, *spec);
+          if (match == encodings.end()) {
+            op->emitError("requested layout is not a propagated candidate for ")
+                << name;
+            return WalkResult::interrupt();
+          }
+          index = std::distance(encodings.begin(), match);
+        }
         decisions.push_back(llvm::json::Object{
+            {"variable", name},
             {"id", id},
             {"function", funcOp.getName().str()},
             {"op", op->getName().getStringRef().str()},
@@ -431,7 +461,7 @@ LogicalResult LayoutPropagation::applyLayoutChoices(
             {"candidates", std::move(encodings)},
             {"default", 0},
             {"choice", index}});
-        if (choice != choices.end()) {
+        if (choice != choices.end() || named != namedLayouts.end()) {
           Attribute chosen = candidates[index];
           candidates.clear();
           candidates.insert(chosen);
@@ -1637,6 +1667,7 @@ public:
       TritonGPURemoveLayoutConversionsPass>::
       TritonGPURemoveLayoutConversionsBase;
 
+  std::map<std::string, std::string> namedLayouts;
   std::map<unsigned, unsigned> choices;
   std::shared_ptr<llvm::json::Array> decisions;
 
@@ -1665,8 +1696,8 @@ public:
       LayoutPropagation layoutPropagation(funcOp);
       layoutPropagation.initAnchorLayout();
       layoutPropagation.propagateLayout();
-      if (decisions &&
-          failed(layoutPropagation.applyLayoutChoices(choices, *decisions)))
+      if (decisions && failed(layoutPropagation.applyLayoutChoices(
+                           choices, namedLayouts, *decisions)))
         return WalkResult::interrupt();
       layoutPropagation.resolveConflicts();
       layoutPropagation.rewrite();
@@ -1741,8 +1772,10 @@ public:
 
 std::unique_ptr<Pass>
 createTracedLayoutPass(std::map<unsigned, unsigned> choices,
+                       std::map<std::string, std::string> namedLayouts,
                        std::shared_ptr<llvm::json::Array> decisions) {
   auto pass = std::make_unique<TritonGPURemoveLayoutConversionsPass>();
+  pass->namedLayouts = std::move(namedLayouts);
   pass->choices = std::move(choices);
   pass->decisions = std::move(decisions);
   return pass;

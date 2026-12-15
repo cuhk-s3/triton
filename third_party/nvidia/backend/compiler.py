@@ -44,7 +44,8 @@ def _ptxas_flags(dials, *, allow_opt):
             flags.append(f"--Ofast-compile={dials['ptxas-fast-compile']}")
     flags.extend(
         _format_flag(f"--{name}", dials[f"ptxas-{name}"]) for name in _PTXAS_OPTIONS if f"ptxas-{name}" in dials)
-    for name in ("disable-optimizer-constants", "dont-merge-basicblocks", "return-at-end"):
+    for name in ("disable-optimizer-constants", "dont-merge-basicblocks", "return-at-end", "compiler-annotations",
+                 "preserve-relocs", "warn-on-spills", "warn-on-local-memory-usage"):
         if dials.get(f"ptxas-{name}", False):
             flags.append(f"--{name}")
     return flags
@@ -242,6 +243,7 @@ class CUDAOptions:
     instrumentation_mode: str = ""
     fpsan_homomorphic_casts: bool = False
     min_shared_mem: Optional[int] = None
+    named_layouts: Optional[dict[str, dict]] = field(default=None, hash=False)
     dials: dict[str, Any] = field(default_factory=dict, hash=False)
 
     def __post_init__(self):
@@ -262,7 +264,8 @@ class CUDAOptions:
 
     def hash(self):
         hash_dict = dict(self.__dict__)
-        hash_dict["dials"] = json.dumps(self.dials, sort_keys=True)
+        for key in ("dials", "named_layouts"):
+            hash_dict[key] = json.dumps(hash_dict[key], sort_keys=True)
         hash_dict["extern_libs"] = tuple((k, file_hash(v)) for k, v in sorted(hash_dict["extern_libs"]))
         key = "_".join([f"{name}-{val}" for name, val in sorted(hash_dict.items())])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -432,6 +435,23 @@ class CUDABackend(BaseBackend):
         if opt.clc:
             nvidia.passes.ttnvgpuir.add_to_clc(pm)
         # optimize TTGIR
+        named_layouts = {}
+        if opt.named_layouts is not None:
+            if not isinstance(opt.named_layouts, dict):
+                raise ValueError("named_layouts must map variable names to layout dictionaries")
+            if "layout-choices" in opt.dials:
+                raise ValueError("cannot combine named_layouts with layout-choices")
+            for variable, layout in opt.named_layouts.items():
+                if not isinstance(variable, str):
+                    raise ValueError(f"invalid layout variable {variable!r}")
+                name, sep, index = variable.partition("#")
+                if not name.isidentifier() or (sep and (not re.fullmatch(r"0|[1-9][0-9]*", index)
+                                                        or name in opt.named_layouts)):
+                    raise ValueError(f"invalid layout variable {variable!r}")
+                if not isinstance(layout, dict):
+                    raise ValueError(f"expected a layout dictionary for {variable!r}")
+                named_layouts[variable] = json.dumps(layout)
+
         choices = opt.dials.get("layout-choices", {})
         tracing = opt.dials.get("layout-trace", False)
         if type(tracing) is not bool:
@@ -449,9 +469,10 @@ class CUDABackend(BaseBackend):
         traces = []
 
         def add_layout_pass():
-            if tracing or "layout-choices" in opt.dials:
+            if tracing or named_layouts or "layout-choices" in opt.dials:
                 row = by_pass.pop(len(traces), {})
-                traces.append(passes.ttgpuir.add_traced_layout_pass(pm, row))
+                bindings = named_layouts if not traces else {}
+                traces.append(passes.ttgpuir.add_traced_layout_pass(pm, row, bindings))
             else:
                 passes.ttgpuir.add_remove_layout_conversions(pm)
 
@@ -538,6 +559,10 @@ class CUDABackend(BaseBackend):
             raise
         if traces:
             trace = [json.loads(read_trace()) for read_trace in traces]
+            for variable in named_layouts:
+                count = sum(variable in (d["variable"], f"{d['variable']}#{d['id']}") for d in trace[0])
+                if count != 1:
+                    raise ValueError(f"expected one first-pass layout decision for {variable!r}, found {count}")
             for row in trace:
                 for decision in row:
                     identity = {k: v for k, v in decision.items() if k != "choice"}
