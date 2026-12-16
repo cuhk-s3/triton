@@ -66,7 +66,7 @@ unchanged. ``_add_canonicalizer`` controls common
 canonicalization passes in TTIR, TTGIR and LLIR. The last two dials affect
 hardware-dependent layouts. Check loads and stores when reviewing those layouts.
 
-See :doc:`layout-search-space` for discovery, replay and measured coverage.
+See :doc:`layout-search-space` for a CUDA JIT example using ``named_layouts``.
 In ordinary CUDA TTGIR lowering, ``layout-trace`` records decisions and
 ``layout-choices`` supplies sparse overrides and enables tracing.
 ``LayoutPropagation::applyLayoutChoices`` accepts only propagated blocked
