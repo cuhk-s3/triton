@@ -610,8 +610,13 @@ def _replace_jit_callables(obj):
 
 
 def compute_cache_key(kernel_key_cache, specialization, options):
-    if "dials" in options:
-        options = options | {"dials": json.dumps(options["dials"], sort_keys=True)}
+    if "pipeline" in options or "dials" in options or "named_layouts" in options:
+        options = options.copy()
+        for name in ("pipeline", "dials", "named_layouts"):
+            if name in options:
+                value = options.pop(name)
+                if name != "pipeline" or value:
+                    options[name] = json.dumps(value, sort_keys=True)
     options_key = str(options)
     key = (tuple(specialization), options_key)
     cache_key = kernel_key_cache.get(key, None)

@@ -34,70 +34,37 @@ void init_triton_analysis(py::module_ &m) {
       .def("run", [](mlir::ModuleMembarAnalysis &analysis) { analysis.run(); });
 }
 
-void init_triton_passes_common(py::module_ &m) {
+void init_autodial(py::module_ &m) {
   using namespace mlir;
-  ADD_PASS_WRAPPER_0("add_sccp", createSCCPPass);
-  ADD_PASS_WRAPPER_0("add_symbol_dce", createSymbolDCEPass);
-  ADD_PASS_WRAPPER_0("add_inliner", createInlinerPass);
-  ADD_PASS_WRAPPER_0("add_canonicalizer", createCanonicalizerPass);
-  m.def("add_canonicalizer", [](PassManager &pm, bool topDown,
-                                const std::string &regionSimplify,
-                                int64_t maxIterations, int64_t maxRewrites,
-                                bool cseBetweenIterations) {
-    CanonicalizerPassOptions options;
-    options.topDownProcessingEnabled = topDown;
-    if (regionSimplify == "disabled")
-      options.regionSimplifyLevel = GreedySimplifyRegionLevel::Disabled;
-    else if (regionSimplify == "normal")
-      options.regionSimplifyLevel = GreedySimplifyRegionLevel::Normal;
-    else if (regionSimplify == "aggressive")
-      options.regionSimplifyLevel = GreedySimplifyRegionLevel::Aggressive;
-    else
-      throw py::value_error("invalid canonicalizer region simplification");
-    options.maxIterations = maxIterations;
-    options.maxNumRewrites = maxRewrites;
-    options.cseBetweenIterations = cseBetweenIterations;
-    pm.addPass(createCanonicalizerPass(std::move(options)));
-  });
-  ADD_PASS_WRAPPER_0("add_cse", createCSEPass);
-  ADD_PASS_WRAPPER_0("add_licm", createLoopInvariantCodeMotionPass);
-  ADD_PASS_WRAPPER_0("print_ir", createPrintIRPass);
-}
-
-void init_triton_passes_ttir(py::module_ &m) {
   using namespace mlir::triton;
-  ADD_PASS_WRAPPER_0("add_combine", createTritonCombineOps);
-  ADD_PASS_OPTION_WRAPPER_3("add_combine", createTritonCombineOps, bool, bool,
-                            bool);
-  ADD_PASS_WRAPPER_0("add_reorder_broadcast", createTritonReorderBroadcast);
-  ADD_PASS_OPTION_WRAPPER_3("add_reorder_broadcast",
-                            createTritonReorderBroadcast, bool, bool, bool);
-  ADD_PASS_WRAPPER_0("add_rewrite_tensor_descriptor_to_pointer",
-                     createTritonRewriteTensorDescriptorToPointer);
-  ADD_PASS_WRAPPER_0("add_loop_unroll", createTritonLoopUnroll);
-  ADD_PASS_OPTION_WRAPPER_1("add_loop_unroll", createTritonLoopUnroll, int);
-  ADD_PASS_WRAPPER_0("add_triton_licm", createTritonLoopInvariantCodeMotion);
-  ADD_PASS_OPTION_WRAPPER_2("add_triton_licm",
-                            createTritonLoopInvariantCodeMotion, bool, bool);
-  ADD_PASS_WRAPPER_0("add_loop_aware_cse", createTritonLoopAwareCSE);
-  ADD_PASS_OPTION_WRAPPER_2("add_loop_aware_cse", createTritonLoopAwareCSE,
-                            bool, bool);
-  ADD_PASS_OPTION_WRAPPER_4("add_convert_to_ttgpuir",
-                            createConvertTritonToTritonGPU, const std::string &,
-                            int, int, int);
-}
-
-void init_triton_passes_ttgpuir(py::module_ &m) {
-  using namespace mlir;
   using namespace mlir::triton::gpu;
-  using namespace mlir::triton::instrument;
+  m.def("add_canonicalizer",
+        [](MlirPassManager pm, bool topDown, const std::string &regionSimplify,
+           int64_t maxIterations, int64_t maxRewrites,
+           bool cseBetweenIterations) {
+          CanonicalizerPassOptions options;
+          options.topDownProcessingEnabled = topDown;
+          if (regionSimplify == "disabled")
+            options.regionSimplifyLevel = GreedySimplifyRegionLevel::Disabled;
+          else if (regionSimplify == "normal")
+            options.regionSimplifyLevel = GreedySimplifyRegionLevel::Normal;
+          else if (regionSimplify == "aggressive")
+            options.regionSimplifyLevel = GreedySimplifyRegionLevel::Aggressive;
+          else
+            throw py::value_error("invalid canonicalizer region "
+                                  "simplification");
+          options.maxIterations = maxIterations;
+          options.maxNumRewrites = maxRewrites;
+          options.cseBetweenIterations = cseBetweenIterations;
+          unwrap(pm)->addPass(createCanonicalizerPass(std::move(options)));
+        });
   m.def(
       "add_traced_layout_pass",
-      [](PassManager &pm, std::map<unsigned, unsigned> choices,
+      [](MlirPassManager pm, std::map<unsigned, unsigned> choices,
          std::map<std::string, std::string> namedLayouts) {
         auto decisions = std::make_shared<llvm::json::Array>();
-        pm.addPass(createTracedLayoutPass(std::move(choices),
-                                          std::move(namedLayouts), decisions));
+        unwrap(pm)->addPass(createTracedLayoutPass(
+            std::move(choices), std::move(namedLayouts), decisions));
         // Read the decisions only after the pass manager has run.
         return py::cpp_function([decisions]() {
           std::string text;
@@ -108,67 +75,41 @@ void init_triton_passes_ttgpuir(py::module_ &m) {
       },
       py::arg("pm"), py::arg("choices"),
       py::arg("named_layouts") = std::map<std::string, std::string>{});
-  ADD_PASS_WRAPPER_0("add_coalesce", createTritonGPUCoalesce);
-  ADD_PASS_OPTION_WRAPPER_1("add_coalesce", createTritonGPUCoalesce, int);
-  ADD_PASS_WRAPPER_0("add_optimize_thread_locality",
-                     createTritonGPUOptimizeThreadLocality);
-  ADD_PASS_OPTION_WRAPPER_1("add_hoist_tmem_alloc",
-                            createTritonGPUHoistTMEMAlloc, bool);
-  ADD_PASS_OPTION_WRAPPER_1("add_assign_latencies",
-                            createTritonGPUAssignLatencies, int);
-  ADD_PASS_WRAPPER_0("add_schedule_loops", createTritonGPUScheduleLoops);
-  ADD_PASS_OPTION_WRAPPER_2("add_pipeline", createTritonGPUPipeline, int, bool);
-  ADD_PASS_OPTION_WRAPPER_1("add_warp_specialize",
-                            createTritonGPUAutomaticWarpSpecialization, int);
-  ADD_PASS_WRAPPER_0("add_prefetch", createTritonGPUPrefetch);
-  ADD_PASS_WRAPPER_0("add_accelerate_matmul", createTritonGPUAccelerateMatmul);
-  ADD_PASS_WRAPPER_0("add_reorder_instructions",
-                     createTritonGPUReorderInstructions);
-  ADD_PASS_OPTION_WRAPPER_1("add_f32_dot_tc", createTritonGPUF32DotTC, bool);
-  ADD_PASS_OPTION_WRAPPER_1("add_optimize_dot_operands",
-                            createTritonGPUOptimizeDotOperands, bool);
-  ADD_PASS_WRAPPER_0("add_remove_layout_conversions",
-                     createTritonGPURemoveLayoutConversions);
-  ADD_PASS_OPTION_WRAPPER_1("add_remove_layout_conversions",
-                            createTritonGPURemoveLayoutConversions, bool);
-  ADD_PASS_WRAPPER_0("add_reduce_data_duplication",
-                     createTritonGPUReduceDataDuplication);
-  ADD_PASS_WRAPPER_0("add_allocate_warp_groups",
-                     createTritonGPUAllocateWarpGroups);
-  ADD_PASS_OPTION_WRAPPER_1("add_allocate_warp_groups",
-                            createTritonGPUAllocateWarpGroups, bool);
-  ADD_PASS_WRAPPER_0("add_allocate_shared_memory", createAllocateSharedMemory);
-  ADD_PASS_WRAPPER_0("add_allocate_global_scratch_memory",
-                     createTritonGPUGlobalScratchAllocationPass);
-  ADD_PASS_WRAPPER_0("add_combine_tensor_select_and_if",
-                     createTritonGPUCombineTensorSelectAndIf);
-  ADD_PASS_OPTION_WRAPPER_2("add_combine_tensor_select_and_if",
-                            createTritonGPUCombineTensorSelectAndIf, bool,
-                            bool);
-  ADD_PASS_WRAPPER_0("add_optimize_accumulator_init",
-                     createTritonGPUOptimizeAccumulatorInit);
-  ADD_PASS_WRAPPER_0("add_fuse_nested_loops", createTritonGPUFuseNestedLoops);
-  ADD_PASS_WRAPPER_0("add_coalesce_async_copy",
-                     createTritonGPUCoalesceAsyncCopy);
-  ADD_PASS_WRAPPER_0("add_global_sanitizer",
-                     createTritonInstrumentGlobalSanitizer);
-  m.def("add_prepare_consan_captures",
-        [](PassManager &pm, const std::string &target) {
-          TritonInstrumentPrepareConSanCapturesOptions options;
-          options.target = target;
-          pm.addPass(createTritonInstrumentPrepareConSanCaptures(options));
-        });
-  ADD_PASS_WRAPPER_0("add_concurrency_sanitizer",
-                     createTritonInstrumentConcurrencySanitizer);
-  ADD_PASS_OPTION_WRAPPER_1("add_fp_sanitizer",
-                            createTritonInstrumentFpSanitizer, bool);
-  ADD_PASS_WRAPPER_0("add_optimize_partition_warps",
-                     createTritonGPUOptimizePartitionWarps);
-  ADD_PASS_OPTION_WRAPPER_1("add_optimize_partition_warps",
-                            createTritonGPUOptimizePartitionWarps, int);
-  m.def("add_canonicalize_llvm_ir", [](mlir::PassManager &pm) {
-    pm.addNestedPass<mlir::LLVM::LLVMFuncOp>(createCanonicalizeLLVMIR());
+  m.def("add_combine", [](MlirPassManager pm, bool selectMaskedLoad,
+                          bool addPtr, bool reshapeReduce) {
+    unwrap(pm)->addPass(
+        createTritonCombineOps({selectMaskedLoad, addPtr, reshapeReduce}));
   });
+  m.def("add_reorder_broadcast", [](MlirPassManager pm, bool moveBroadcast,
+                                    bool moveSplat, bool canonicalizeShapes) {
+    unwrap(pm)->addPass(createTritonReorderBroadcast(
+        {moveBroadcast, moveSplat, canonicalizeShapes}));
+  });
+  m.def("add_loop_unroll", [](MlirPassManager pm, int factor) {
+    unwrap(pm)->addPass(createTritonLoopUnroll({factor}));
+  });
+  m.def("add_triton_licm", [](MlirPassManager pm, bool pure, bool loads) {
+    unwrap(pm)->addPass(createTritonLoopInvariantCodeMotion({pure, loads}));
+  });
+  m.def("add_loop_aware_cse", [](MlirPassManager pm, bool pre, bool post) {
+    unwrap(pm)->addPass(createTritonLoopAwareCSE({pre, post}));
+  });
+  m.def("add_coalesce", [](MlirPassManager pm, int width) {
+    unwrap(pm)->addPass(createTritonGPUCoalesce({width}));
+  });
+  m.def("add_optimize_partition_warps", [](MlirPassManager pm, int width) {
+    unwrap(pm)->addPass(createTritonGPUOptimizePartitionWarps({width}));
+  });
+  m.def("add_combine_tensor_select_and_if",
+        [](MlirPassManager pm, bool simplify, bool merge) {
+          unwrap(pm)->addPass(
+              createTritonGPUCombineTensorSelectAndIf({simplify, merge}));
+        });
+  m.def("add_gluon_canonicalizer",
+        [](MlirPassManager pm, bool eliminate, bool arithmetic, bool shapes) {
+          unwrap(pm)->addPass(
+              gluon::createGluonCanonicalize({eliminate, arithmetic, shapes}));
+        });
 }
 
 void init_plugin_passes(py::module_ &m) {
@@ -201,36 +142,6 @@ void init_plugin_passes(py::module_ &m) {
       "functions for each pass.");
 }
 
-void init_triton_passes_convert(py::module_ &m) {
-  using namespace mlir;
-  ADD_PASS_WRAPPER_0("add_scf_to_cf", createSCFToControlFlowPass);
-  ADD_PASS_WRAPPER_0("add_cf_to_llvmir", createConvertControlFlowToLLVMPass);
-  ADD_PASS_WRAPPER_0("add_index_to_llvmir", createConvertIndexToLLVMPass);
-  ADD_PASS_WRAPPER_0("add_arith_to_llvmir", createArithToLLVMConversionPass);
-  ADD_PASS_WRAPPER_0("add_nvvm_to_llvm", createConvertNVVMToLLVMPass);
-  ADD_PASS_WRAPPER_0("add_reconcile_unrealized_casts",
-                     createReconcileUnrealizedCastsPass);
-}
-
-void init_triton_passes_llvmir(py::module_ &m) {
-  using namespace mlir;
-  ADD_PASS_WRAPPER_0("add_di_scope", mlir::createLLVMDIScope);
-  ADD_PASS_WRAPPER_0("add_di_local_variable", mlir::createLLVMDILocalVariable);
-}
-
-void init_gluon_passes(py::module_ &m) {
-  using namespace mlir;
-  namespace gluon = mlir::triton::gluon;
-  ADD_PASS_WRAPPER_0("add_resolve_auto_encodings",
-                     gluon::createGluonResolveAutoEncodingsPass);
-  ADD_PASS_WRAPPER_0("add_canonicalizer", gluon::createGluonCanonicalize);
-  ADD_PASS_OPTION_WRAPPER_3("add_canonicalizer", gluon::createGluonCanonicalize,
-                            bool, bool, bool);
-  ADD_PASS_WRAPPER_0("add_inliner", gluon::createGluonInline);
-  ADD_PASS_WRAPPER_0("add_infer_coalesced_encodings",
-                     gluon::createGluonInferCoalescedEncodingsPass);
-}
-
 } // namespace
 
 void init_triton_passes(py::module_ &m) {
@@ -250,6 +161,8 @@ void init_triton_passes(py::module_ &m) {
   mlir::triton::gluon::registerGluonPasses();
   mlir::registerLLVMIRPasses();
 
+  auto autodial = m.def_submodule("autodial");
+  init_autodial(autodial);
   auto analysis_m = m.def_submodule("analysis");
   init_triton_analysis(analysis_m);
   auto plugin_m = m.def_submodule("plugin");

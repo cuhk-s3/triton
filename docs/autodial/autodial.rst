@@ -45,6 +45,7 @@ toolchain versions when reproducing a result.
    Unreleased,"Compiler annotations, preserved relocations and warnings for spills and local memory now have individual ptxas switches. Previously they required raw flags. All default to off.","Check duplicate raw flags, cubin metadata and presets using --warning-as-error."
    Unreleased,"CUDA previously accepted only positional layout overrides. New JIT keywords choices and decisions select propagated layouts by variable name. Trace records now include variable.","Refresh saved digests and verify first-pass names and output on elementwise workloads."
    Unreleased,"The draft choices and decisions keywords are replaced by named_layouts. Each variable now maps directly to its layout.","Inline each referenced layout in launch presets and recheck first-pass matches."
+   Unreleased,"Rebased onto ae92c6a4c1. Explicit MLIR options and layout data now use AutoDial nanobind functions with upstream PassManager. Defaults retain textual pipelines.","Recheck exported stages, cached presets and named layout decisions. On SM121 default pipeline replay matched all compiled artifacts for vector add, softmax, FP16 matmul and Gluon memcpy. Numerical checks and the named layout example passed."
 
 Reading the tables
 ------------------
@@ -58,6 +59,18 @@ no flag. Review native flags individually for changes to numerical semantics.
 
 MLIR
 ----
+
+The CUDA stage builders use MLIR text for default passes and Python
+switches for optional passes. Explicit pass parameters and layout tracing
+use ``libtriton.passes.autodial`` with the same pass manager. The NVIDIA
+CGA pass uses ``libtriton.nvidia.autodial.add_assign_cga_layouts``.
+
+A ``pipeline`` entry replaces that stage's entire MLIR sequence, including
+its MLIR dials. Native LLVM and ptxas settings still apply.
+``get_default_pipeline`` includes serializable MLIR dials. Layout tracing,
+choices and named overrides require the built-in TTGIR builder and cannot
+be exported as text. Omit them when exporting and leave the ``ttgir``
+key out of overrides when using these features.
 
 TTIR, TTGIR, Gluon and LLIR refer to ``make_ttir``, ``make_ttgir``,
 ``gluon_to_ttgir`` and ``make_llir``, respectively. The first nine switches
@@ -95,7 +108,7 @@ With branch simplification disabled, a select still used inside the branch
 cannot become a result of that same conditional. The two switches preserve
 numerical policy. Check nested control flow before automatic use.
 
-Both ``passes.gluon.add_canonicalizer`` calls in ``gluon_to_ttgir``
+Both ``passes.autodial.add_gluon_canonicalizer`` calls in ``_build_gluon_pipeline``
 share three options in ``Canonicalize::runOnOperation``. They control
 liveness-based dead loop argument elimination, arithmetic dialect and
 operation patterns, and broadcast, expand_dims and reshape patterns.
@@ -104,7 +117,7 @@ resolution, target-specific pattern registration and the separate ConSan
 cleanup unchanged. They do not alter numerical policy. Check results and
 IR on the intended workload before automatic use.
 
-In ``make_ttir``, ``reorder-broadcast`` gates the entire
+In ``_build_ttir_pipeline``, ``reorder-broadcast`` gates the entire
 ``ReorderBroadcastPass::runOnOperation``. Its first two suboptions move
 compatible broadcasts or splat-like inputs past memory-effect-free elementwise
 operations. The third registers local canonicalization patterns for
@@ -126,7 +139,7 @@ loop canonicalization remain enabled within the pass. The four suboptions
 do not change numerical policy. Review output and compile cost before
 automatic use.
 
-In ``make_ttir``, ``passes.ttir.add_combine`` controls three pattern
+In ``_build_ttir_pipeline``, ``passes.autodial.add_combine`` controls three pattern
 registrations in ``CombineOpsPass::runOnOperation``. The first folds a
 select into a single-use masked load with a matching splatted condition and
 a dominating fallback. The second combines compatible nested pointer offsets.
@@ -135,7 +148,7 @@ used only by reductions or histograms. Changing element order may affect
 floating-point rounding. Disabling a pattern leaves other passes free to
 perform equivalent rewrites. Review each pattern before automatic use.
 
-In ``make_ttir``, ``passes.ttir.add_loop_unroll`` sets the fallback
+In ``_build_ttir_pipeline``, ``passes.autodial.add_loop_unroll`` sets the fallback
 ``defaultUnrollFactor`` in ``LoopUnrollPass::getUnrollFactorOrDefault``.
 An explicit ``tt.loop_unroll_factor`` from ``tl.range`` wins, including 1.
 The fallback applies to each unannotated ``scf.for`` before LLVM unrolling.
@@ -512,3 +525,98 @@ The branch multiplication used the true operand only with simplification on.
 All combinations preserved GB10 softmax and Gluon memcpy results and PTX.
 Offline SM80 softmax PTX also matched. Gluon reproducers showed both switches
 on the frontend and LLIR calls.
+
+CUDA MLIR pipeline customization
+--------------------------------
+
+Use the CUDA backend to export complete pass sequences for a target.
+The returned dictionary contains editable MLIR text without the outer
+``any(...)`` anchor. Export builds pass managers without running the passes.
+It ignores any supplied ``pipeline`` overrides.
+
+.. code-block:: python
+
+   import triton
+   from triton.compiler import make_backend
+   from triton.runtime import driver
+
+   target = driver.active.get_current_target()
+   backend = make_backend(target)
+   options = {"num_warps": 4, "num_stages": 3}
+   pipeline = backend.get_default_pipeline(options)
+   pipeline["ttir"] = pipeline["ttir"].replace("triton-combine", "cse,triton-combine", 1)
+   kernel[grid](x, y, output, n, pipeline=pipeline, **options)
+   compiled = triton.compile(src, target=target, options=dict(options, pipeline=pipeline))
+
+For Gluon, import ``Language`` from ``triton.backends.compiler`` and call
+``backend.get_default_pipeline(options, language=Language.GLUON)``.
+Regenerate the text when changing targets, compiler options, plugins or
+instrumentation. For autotuned kernels, generate it for the actual configuration.
+
+Stage reference
+~~~~~~~~~~~~~~~
+
+Each supplied string replaces the entire main MLIR pass sequence for that
+stage. Use the syntax accepted by ``PassManager.add``, including nested passes
+and pass options. Missing keys select the original backend sequence.
+An empty string runs no main passes. Unknown keys are ignored during
+construction but still affect caching. Dictionary order does not affect
+caching. Pass order does.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Key
+     - CUDA stage
+     - Default sequence builder
+     - Applies to
+   * - ttir
+     - make_ttir
+     - _build_ttir_pipeline
+     - Triton
+   * - ttgir
+     - make_ttgir
+     - _build_ttgir_pipeline
+     - Triton to TTGIR
+   * - gluon
+     - gluon_to_ttgir
+     - _build_gluon_pipeline
+     - Gluon to TTGIR
+   * - llir
+     - make_llir
+     - _build_llir_pipeline
+     - Both languages, TTGIR to LLVM dialect
+
+Only stages reached from the input IR run. Overrides must include all
+required conversions, target-specific passes, synchronization and any
+desired sanitizer or instrumentation passes. No defaults are appended.
+Invalid sequences can fail compilation or silently produce incorrect
+results. All stages are manual only. Start with the exported defaults,
+try one extra CSE pass and verify numerical results before benchmarking.
+
+Module attributes, diagnostics, reproducers, metadata extraction and
+separate debug-info runs remain backend-managed. Use
+``knobs.runtime.add_stages_inspection_hook`` for Python stage replacements,
+including native LLVM processing, PTX generation and cubin assembly.
+A wrapper that calls the original stage inherits its pipeline options.
+Include hook logic and presets in the hook cache key and keep them fixed
+during asynchronous compilation.
+
+Pipeline change history
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Unreleased, based on ac70176e3c
+  Added CUDAOptions.pipeline and CUDABackend.get_default_pipeline.
+  The initial fragment implementation removed its Python allowlist and
+  was superseded by full stage replacement. Defaults and bindings are
+  unchanged. The old keys ttir.optimize, ttgir.post_pipeline, ttgir.dce,
+  ttgir.cleanup, gluon.optimize and llir.cleanup no longer apply. Export
+  fresh defaults and edit the relevant sequence before reusing a preset.
+  Recheck plugin insertion points, target options and numerical results.
+
+  For vector add, softmax and FP16 matmul, reloading exported defaults
+  produced identical TTIR, TTGIR, LLIR, PTX and cubins on SM80 and SM121.
+  On SM121 the three kernels matched default outputs bit for bit, and
+  Gluon memcpy matched its input. Short 256 by 256 launch measurements
+  for the three Triton kernels were about 11, 8–9 and 10 microseconds
+  respectively with either configuration. These are smoke measurements.
