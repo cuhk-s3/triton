@@ -11,6 +11,8 @@
 #include <optional>
 #include <stdexcept>
 
+#include "mlir/Bindings/Python/IRCore.h"
+#include "mlir/CAPI/IR.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
@@ -36,6 +38,7 @@
 #include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
+using mlir::python::MLIR_BINDINGS_PYTHON_DOMAIN::PyMlirContext;
 namespace py = nanobind;
 namespace tt = triton;
 namespace ttg = triton::gpu;
@@ -362,9 +365,14 @@ void init_gluon_ir(py::module_ &m) {
 
   py::class_<GluonOpBuilder, TritonOpBuilder>(m, "GluonOpBuilder",
                                               py::dynamic_attr())
-      .def(py::init<MLIRContext *, std::string>(), py::arg("context"),
-           py::arg("arch") = "")
-      .def("get_op_builder", &GluonOpBuilder::getBuilder, ret::reference)
+      .def(
+          "__init__",
+          [](GluonOpBuilder *self, PyMlirContext &ctx, std::string arch) {
+            new (self) GluonOpBuilder(unwrap(ctx.get()), std::move(arch));
+          },
+          py::arg("context"), py::arg("arch") = "", py::keep_alive<1, 2>())
+      .def("get_op_builder", &GluonOpBuilder::getBuilder,
+           ret::reference_internal)
       .def("get_cache_policy",
            [](GluonOpBuilder &self, const std::string &cacheModifier,
               const std::string &evictionPolicy) -> Attribute {

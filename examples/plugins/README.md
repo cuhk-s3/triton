@@ -81,8 +81,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #loc1 = loc("/home/triton/test.py":14:4)
 ```
 
-Running same code but loading the plugin library also produces the same results since, while the plugin pass has been loaded and registered with the
-pass manager it is not inserted into the compiler pass pipeline:
+Setting the plugin path alone leaves the compiler pipeline unchanged.
 
 ``` bash
 TRITON_PLUGIN_PATHS=/home/triton/python/triton/plugins/libTritonPluginsTestLib.so python test.py
@@ -98,7 +97,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #loc1 = loc("/home/triton/test.py":14:4)
 ```
 
-Finally, if we both load the plugin at runtime and insert the pass pipeline hook into the kernel code:
+For this example, set `TRITON_PLUGIN_PATHS` to the path of a single plugin library.
+Call `passes.plugin.extend_with(path)` once to register its passes, then use their
+MLIR names with `pm.add()`. The sample pass accepts a warp count through
+`pm.add("tritongpu-plugin{num-warps=8}")`.
 
 ``` python
 import torch
@@ -109,6 +111,8 @@ import pathlib
 import triton
 import triton.language as tl
 from triton._C.libtriton import ir, passes
+from triton._C.mlir.passmanager import PassManager
+from triton.backends.compiler import enable_debug, source_diagnostics
 from triton import knobs
 
 DEVICE = triton.runtime.driver.active.get_active_torch_device()
@@ -132,10 +136,12 @@ def inspect_stages_hook(self=None, stages=None, options=None, language=None, cap
 
     def make_ttir_wrapper(mod, metadata, opt, capability):
         mod = self.make_ttir(mod, metadata, opt, capability)
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
-        passes.plugin.add_plugin(pm)
-        pm.run(mod, 'make_ttir_plugin')
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
+        pm.add("tritongpu-plugin")
+        ir.enable_reproducer(pm, mod, 'make_ttir_plugin')
+        with source_diagnostics(mod.context):
+            pm.run(mod.operation)
         return mod
 
     stages["ttir"] = lambda src, metadata: make_ttir_wrapper(src, metadata, options, capability)
@@ -154,7 +160,8 @@ if __name__ == '__main__':
     print(h.asm["ttgir"])
 
     if "TRITON_PLUGIN_PATHS" in os.environ:
-      knobs.runtime.add_stages_inspection_hook = inspect_stages_hook
+        passes.plugin.extend_with(os.environ["TRITON_PLUGIN_PATHS"])
+        knobs.runtime.add_stages_inspection_hook = inspect_stages_hook
     h = kernel[grid](BLOCK_SIZE=1024)
     print(h.asm["ttgir"])
 
@@ -203,37 +210,36 @@ without needing any core compiler changes or rebuilding Triton.
 
 ## Example 3: Inserting a new pass into the compiler pipeline at an arbitrary point.
 
-Example 2 added a new pass to the end of the ttgir "stage". However the plugin pass's location is arbitrary and can be dynamically inserted anywhere in the pipeline. Replacing the inspect_stages_hook function from example 2 instead with:
+Example 2 adds a pass at the end of the TTIR stage. To insert it immediately
+after loop unrolling in the CUDA pipeline, replace the hook in Example 2 with
+the following code.
 
 ```python
 def inspect_stages_hook(self=None, stages=None, options=None, language=None, capability=None):
     if all(arg is None for arg in (stages, options, language, capability)):
         return get_key(), get_hash()
+    import importlib.util, inspect, sys, textwrap
     module_name = 'dynamic_module'
     spec = importlib.util.spec_from_loader(module_name, loader=None)
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     stage_src = textwrap.dedent(inspect.getsource(self.make_ttir))
-    stage_src = 'from triton._C.libtriton import ir, passes, llvm, amd, nvidia\n' + stage_src
-    # Inject plugin pass right after loop unroll in the dynamically loaded stage source
-    stage_src = stage_src.replace(
-        "passes.ttir.add_loop_unroll(pm)",
-        "passes.ttir.add_loop_unroll(pm)\n    passes.plugin.add_plugin(pm)"
-    )
+    stage_src = ('from triton._C.libtriton import ir\n'
+                 'from triton._C.mlir.passmanager import PassManager\n'
+                 'from triton.backends.compiler import enable_debug, source_diagnostics\n' + stage_src)
+    stage_src = stage_src.replace("triton-loop-unroll", "triton-loop-unroll,tritongpu-plugin", 1)
     exec(stage_src, module.__dict__)
     make_lambda = lambda f: lambda src, metadata: f(src, metadata, options, capability)
     stages["ttir"] = make_lambda(module.make_ttir)
     return get_key(), get_hash()
 ```
-directs the new pass's placement based on other surrounding passes. Knowing which passes are in the pipeline a priori can be challenging, therefore in the next example we show how to dump and inspect the entire pipeline that is run for a particular kernel to allow for precise placement of specialized out of tree passes even if the upstream pass pipeline structure changes.
+Use `print(pm)` before `pm.run(mod.operation)` to inspect the registered pass names and options.
 
 ## Example 4: Fully customizing the compiler pipeline with pass and op insertions at arbitrary locations
 
-Here we now run two kernels one with the full standard Triton pipeline and one with fully customized pipeline entirely from within
-kernel code with modifying any core Triton compiler code or recompiling. We run the kernel with a hook to output the standard pipeline, modify
-the compiler.py file to insert our out of tree pass before add_loop_unroll pass (although there is no restriction of where it can be inserted),
-then run the second kernel with a different pipeline. This modification can, as before, be seen in the kernel function name modification by the
-inserted pass.
+The first kernel saves the CUDA stages to `compiler_override.py`. The example
+inserts `tritongpu-plugin` before `triton-loop-unroll` in that file and runs the
+second kernel with the modified stages.
 
 ``` python
 import torch
@@ -273,7 +279,10 @@ def dump_stages_hook(self=None, stages=None, options=None, language=None, capabi
     source_code = (
         source_code
         + "\n"
-        + "from triton._C.libtriton import ir, passes, llvm, amd, nvidia"
+        + "from triton._C.libtriton import ir\n"
+        + "from triton._C.mlir.passmanager import PassManager\n"
+        + "from triton.backends.compiler import enable_debug, source_diagnostics\n"
+        + "from triton._instrumentation import is_enabled"
     )
     source_code = source_code + "\n" + "class GPUOverrideBackend:"
     source_code = source_code + "\n" + inspect.getsource(self.make_ttir)
@@ -327,15 +336,13 @@ if __name__ == '__main__':
     filename = "compiler_override.py"
 
     with open(filename, "r") as infile:
-        file_str = infile.readlines()
+        source = infile.read()
 
     with open(filename, "w") as outfile:
-        for line in file_str:
-            if "add_loop_unroll" in line:
-                outfile.write("\n        passes.plugin.add_plugin(pm)\n")
-            outfile.write(line)
+        outfile.write(source.replace("triton-loop-unroll", "tritongpu-plugin,triton-loop-unroll", 1))
     if "TRITON_PLUGIN_PATHS" in os.environ:
-      knobs.runtime.add_stages_inspection_hook = override_stages
+        passes.plugin.extend_with(os.environ["TRITON_PLUGIN_PATHS"])
+        knobs.runtime.add_stages_inspection_hook = override_stages
     h = kernel2[grid](BLOCK_SIZE=1024)
     print(h.asm["ttgir"])
 ```

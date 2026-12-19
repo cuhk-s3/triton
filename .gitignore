@@ -13,6 +13,7 @@ python/triton*.egg-info/
 python/triton_kernels/triton*.egg-info/
 
 python/triton/_C/*.pyd
+python/triton/_C/mlir/
 python/triton/_C/*.so
 python/triton/_C/*.so.*
 python/triton/_C/*.dylib

@@ -324,6 +324,14 @@ endif()
 
 if(TRITON_BUILD_PYTHON_MODULE)
   message(STATUS "Adding Python module")
+  if(NOT TRITON_WHEEL_DIR)
+    message(FATAL_ERROR "TRITON_WHEEL_DIR must be set.")
+  endif()
+  if(NOT TARGET MLIRPythonExtension.Core OR NOT TARGET MLIRPythonExtension.MLIRPythonSupport
+     OR NOT TARGET MLIRPythonSources.Core.Python)
+    message(FATAL_ERROR "Triton requires MLIR Python bindings. Set LLVM_SYSPATH to an LLVM "
+      "installation built with MLIR_ENABLE_BINDINGS_PYTHON=ON and installed with mlir-python-sources.")
+  endif()
   set(PYTHON_SRC_PATH ${CMAKE_CURRENT_SOURCE_DIR}/python/src)
   include_directories(${PYTHON_SRC_PATH})
 
@@ -443,6 +451,28 @@ if(TRITON_BUILD_PYTHON_MODULE)
   # Link triton with its dependencies
   target_link_libraries(triton PRIVATE ${TRITON_LIBRARIES})
 
+  # Put both Python entry points in one DSO. Loading a separately linked
+  # _mlir extension would give its contexts a different set of MLIR TypeIDs.
+  get_target_property(mlir_python_libs MLIRPythonExtension.Core mlir_python_EMBED_CAPI_LINK_LIBS)
+  target_link_libraries(triton PRIVATE MLIRPythonExtension.Core
+    MLIRPythonExtension.MLIRPythonSupport ${mlir_python_libs} MLIRCAPITransforms)
+  foreach(target triton ${triton_plugins})
+    target_compile_definitions(${target} PRIVATE
+      MLIR_PYTHON_PACKAGE_PREFIX=triton._C.mlir.
+      MLIR_BINDINGS_PYTHON_DOMAIN=triton_mlir)
+  endforeach()
+
+  get_target_property(mlir_python_root MLIRPythonSources.Core.Python INTERFACE_INCLUDE_DIRECTORIES)
+  get_target_property(mlir_python_sources MLIRPythonSources.Core.Python INTERFACE_SOURCES)
+  set(mlir_package "${TRITON_WHEEL_DIR}/_C/mlir")
+  foreach(source IN LISTS mlir_python_sources)
+    file(RELATIVE_PATH relative_source "${mlir_python_root}" "${source}")
+    configure_file("${source}" "${mlir_package}/${relative_source}" COPYONLY)
+  endforeach()
+  foreach(source _mlir.py _site_initialize_0.py)
+    configure_file("${PYTHON_SRC_PATH}/mlir/${source}" "${mlir_package}/_mlir_libs/${source}" COPYONLY)
+  endforeach()
+
   # Do not propagate libraries that libtriton depends on. This ensures that
   # targets that link against libtriton do not accidentally link in their own
   # copies of core Triton code and LLVM.
@@ -458,15 +488,15 @@ if(TRITON_BUILD_PYTHON_MODULE)
   target_link_options(triton PRIVATE ${LLVM_LDFLAGS})
 
   if(NOT TRITON_EXT_ENABLED)
-    # When extensions are disabled, only export the Python entrypoint.
+    # When extensions are disabled, only export the Python entry points.
     set(TRITON_EXPORT_SYMBOLS_FILE "${CMAKE_CURRENT_BINARY_DIR}/triton.exports")
     if(APPLE)
-      set(TRITON_EXPORT_SYMBOLS_FILE_CONTENT "_PyInit_libtriton\n")
+      set(TRITON_EXPORT_SYMBOLS_FILE_CONTENT "_PyInit_libtriton\n_PyInit__mlir\n")
       target_link_options(triton PRIVATE
         "LINKER:-exported_symbols_list,${TRITON_EXPORT_SYMBOLS_FILE}")
     elseif(UNIX)
       set(TRITON_EXPORT_SYMBOLS_FILE_CONTENT
-        "{\n  global:\n    PyInit_libtriton;\n  local:\n    *;\n};\n")
+        "{\n  global:\n    PyInit_libtriton;\n    PyInit__mlir;\n  local:\n    *;\n};\n")
       target_link_options(triton PRIVATE
         "LINKER:--version-script,${TRITON_EXPORT_SYMBOLS_FILE}")
     endif()
@@ -476,10 +506,6 @@ if(TRITON_BUILD_PYTHON_MODULE)
 
   if (NOT DEFINED LLVM_SYSPATH)
       message(FATAL_ERROR "LLVM_SYSPATH must be set.")
-  endif()
-
-  if (NOT DEFINED TRITON_WHEEL_DIR)
-      message(FATAL_ERROR "TRITON_WHEEL_DIR must be set.")
   endif()
 
   configure_file(

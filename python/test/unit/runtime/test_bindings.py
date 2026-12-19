@@ -1,5 +1,6 @@
 import triton
 import triton.language as tl
+from triton._C.mlir.ir import Context
 
 import torch
 import math
@@ -105,11 +106,10 @@ def test_module_walk(device):
                     if not isinstance(arg, torch.Tensor)},
     )
 
-    context = triton._C.libtriton.ir.context()
+    context = Context()
     options = backend.parse_options(dict())
     codegen_fns = dict()
     module_map = backend.get_module_map()
-    triton._C.libtriton.ir.load_dialects(context)
     backend.load_dialects(context)
 
     ttir_module = src.make_ir(target, options, codegen_fns, module_map, context)

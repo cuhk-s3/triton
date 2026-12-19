@@ -1,4 +1,8 @@
 #include "ir.h"
+#include "mlir/Bindings/Python/IRCore.h"
+#include "mlir/Bindings/Python/NanobindAdaptors.h"
+#include "mlir/CAPI/IR.h"
+#include "mlir/CAPI/Pass.h"
 
 #include <cstring>
 #include <nanobind/nanobind.h>
@@ -44,6 +48,7 @@
 #include "triton/Tools/PluginUtils.h"
 #include "triton/Tools/Sys/Dump.h"
 #include "triton/Tools/Sys/GetEnv.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/SourceMgr.h"
 #include <memory>
 #include <stdexcept>
@@ -52,100 +57,58 @@ namespace {
 
 namespace py = nanobind;
 using namespace mlir;
+using mlir::python::MLIR_BINDINGS_PYTHON_DOMAIN::PyMlirContext;
 using namespace triton;
 namespace tt = triton;
 namespace ttg = triton::gpu;
 namespace ttng = triton::nvidia_gpu;
 
-// Function to parse a comma-separated string into a vector of C-style strings
-llvm::SmallVector<const char *, 3>
-parseCommaSeparatedValues(const std::string &input,
-                          llvm::SmallVector<std::string, 3> &storage) {
-  llvm::SmallVector<StringRef, 3> split;
-  llvm::SmallVector<const char *, 3> result;
-  StringRef(input.c_str()).split(split, ',');
-  llvm::transform(split, std::back_inserter(result), [&storage](StringRef str) {
-    // StringRefs are not always null-terminated.
-    // The purpose for this storage pattern is to
-    // produce a collection of C-strings that are.
-    storage.push_back(str.str());
-    return storage.back().c_str();
-  });
-  return result;
-}
+// Show MLIR diagnostics at their Python source locations. The source manager
+// must outlive the diagnostic handler that refers to it.
+struct TritonSourceMgrDiagnosticHandler : private llvm::SourceMgr,
+                                          public SourceMgrDiagnosticHandler {
+  explicit TritonSourceMgrDiagnosticHandler(MLIRContext *ctx)
+      : SourceMgrDiagnosticHandler(*this, ctx, llvm::errs()), context(ctx),
+        printOperations(ctx->shouldPrintOpOnDiagnostic()),
+        printStacktraces(ctx->shouldPrintStackTraceOnDiagnostic()) {
+    auto settings = triton::tools::getStrEnv("MLIR_ENABLE_DIAGNOSTICS");
+    llvm::SmallVector<StringRef, 4> options;
+    StringRef(settings).split(options, ',');
+    bool remarks = llvm::is_contained(options, "remarks");
+    bool warnings = remarks || llvm::is_contained(options, "warnings");
+    bool stacktraces = llvm::is_contained(options, "stacktraces");
+    context->printOpOnDiagnostic(llvm::is_contained(options, "operations"));
+    context->printStackTraceOnDiagnostic(stacktraces);
+    if (stacktraces && context->isMultithreadingEnabled()) {
+      context->disableMultithreading();
+      restoreThreading = true;
+    }
 
-// Run the pass manager under a source manager diagnostic handler, which
-// enables emitted MLIR diagnostics to directly reference Python source
-// code. This diagnostic handler supports filtering diagnostic info by
-// severity levels.
-struct TritonSourceMgrDiagnosticHandler : public SourceMgrDiagnosticHandler {
-  TritonSourceMgrDiagnosticHandler(MLIRContext *ctx,
-                                   DiagnosticSeverity minSeverity)
-      : SourceMgrDiagnosticHandler(sourceMgr, ctx, llvm::errs()) {
-    setHandler([this, minSeverity](Diagnostic &diag) {
+    setHandler([this, warnings, remarks](Diagnostic &diag) {
       auto severity = diag.getSeverity();
-      switch (severity) {
-      case DiagnosticSeverity::Error:
-        break;
-      case DiagnosticSeverity::Warning:
-        if (minSeverity == DiagnosticSeverity::Error)
-          return success();
-        break;
-      case DiagnosticSeverity::Remark:
-        if (minSeverity == DiagnosticSeverity::Error ||
-            minSeverity == DiagnosticSeverity::Warning)
-          return success();
-        break;
-      case DiagnosticSeverity::Note:
-        // notes are handled somewhere else.
+      if (severity == DiagnosticSeverity::Note)
         return failure();
-      default:
-        llvm_unreachable("Unknown diagnostic severity");
-      }
+      if ((severity == DiagnosticSeverity::Warning && !warnings) ||
+          (severity == DiagnosticSeverity::Remark && !remarks))
+        return success();
       emitDiagnostic(diag);
       return success();
     });
   }
 
-  llvm::SourceMgr sourceMgr;
+  ~TritonSourceMgrDiagnosticHandler() {
+    context->printOpOnDiagnostic(printOperations);
+    context->printStackTraceOnDiagnostic(printStacktraces);
+    if (restoreThreading)
+      context->enableMultithreading();
+  }
+
+private:
+  MLIRContext *context;
+  bool printOperations;
+  bool printStacktraces;
+  bool restoreThreading = false;
 };
-
-TritonSourceMgrDiagnosticHandler
-setupTritonDiagnosticHandler(MLIRContext *context) {
-  bool showOperations = false, showStacktraces = false, showRemarks = false,
-       showWarnings = false;
-
-  if (auto enableDiagnostics =
-          triton::tools::getStrEnv("MLIR_ENABLE_DIAGNOSTICS");
-      !enableDiagnostics.empty()) {
-    llvm::SmallVector<std::string, 3> storage;
-    parseCommaSeparatedValues(enableDiagnostics, storage);
-    for (auto &str : storage) {
-      if (str == "warnings") {
-        showWarnings = true;
-      } else if (str == "remarks") {
-        showRemarks = true;
-      } else if (str == "stacktraces") {
-        showStacktraces = true;
-      } else if (str == "operations") {
-        showOperations = true;
-      }
-      // we show errors by default, so no need to set it
-    }
-  }
-
-  DiagnosticSeverity minSeverity =
-      showWarnings ? DiagnosticSeverity::Warning : DiagnosticSeverity::Error;
-  minSeverity = showRemarks ? DiagnosticSeverity::Remark : minSeverity;
-
-  context->printOpOnDiagnostic(showOperations);
-  context->printStackTraceOnDiagnostic(showStacktraces);
-  if (showStacktraces) {
-    context->disableMultithreading();
-  }
-
-  return TritonSourceMgrDiagnosticHandler(context, minSeverity);
-}
 
 // Allow dump a reproducer in the console on crash.
 struct ConsoleReproducerStream : public mlir::ReproducerStream {
@@ -171,8 +134,7 @@ OpPrintingFlags getOpPrintingFlags() {
 }
 
 py::list getTensorDescMetadata(ModuleOp &mod) {
-  TritonSourceMgrDiagnosticHandler handler =
-      setupTritonDiagnosticHandler(mod.getContext());
+  TritonSourceMgrDiagnosticHandler handler(mod.getContext());
 
   py::list result;
   triton::FuncOp kernelFunc;
@@ -326,17 +288,27 @@ void init_triton_ir(py::module_ &m) {
       .value("FP16", ScaleDotElemType::FP16)
       .export_values();
 
-  py::class_<MLIRContext>(m, "context")
-      .def(py::new_(
-          []() { return new MLIRContext(MLIRContext::Threading::DISABLED); }))
-      .def("printOpOnDiagnostic",
-           [](MLIRContext &self, bool v) { self.printOpOnDiagnostic(v); })
-      .def("printStackTraceOnDiagnostic", [](MLIRContext &self, bool v) {
-        self.printStackTraceOnDiagnostic(v);
-      });
+  auto contextClass = py::module_::import_("triton._C.mlir.ir").attr("Context");
+  m.attr("context") = contextClass;
+  contextClass.attr("printOpOnDiagnostic") = py::cpp_function(
+      [](PyMlirContext &self, bool v) {
+        unwrap(self.get())->printOpOnDiagnostic(v);
+      },
+      py::is_method());
+  contextClass.attr("printStackTraceOnDiagnostic") = py::cpp_function(
+      [](PyMlirContext &self, bool v) {
+        unwrap(self.get())->printStackTraceOnDiagnostic(v);
+      },
+      py::is_method());
 
   py::class_<SourceMgrDiagnosticHandler>(m, "source_mgr_diag")
-      .def(py::init<llvm::SourceMgr &, MLIRContext *>());
+      .def(
+          "__init__",
+          [](SourceMgrDiagnosticHandler *self, llvm::SourceMgr &mgr,
+             PyMlirContext &ctx) {
+            new (self) SourceMgrDiagnosticHandler(mgr, unwrap(ctx.get()));
+          },
+          py::keep_alive<1, 3>());
 
   static std::vector<mlir::triton::plugin::TritonPlugin> plugins;
   m.def(
@@ -350,15 +322,14 @@ void init_triton_ir(py::module_ &m) {
         }
         auto plugin = std::move(*pluginOrErr);
 
-        // Store the plugin for later (i.e., `load_dialects`)
+        // Store the plugin for subsequent calls to `register_dialects`.
         plugins.push_back(std::move(plugin));
       },
       "Given a path to a Triton extension, register any dialects to be loaded "
-      "in `load_dialects`.");
+      "in `register_dialects`.");
 
-  m.def("load_dialects", [](MLIRContext &context) {
-    DialectRegistry registry;
-
+  m.def("register_dialects", [](MlirDialectRegistry handle) {
+    auto &registry = *unwrap(handle);
     // Register plugin dialects.
     for (const auto &plugin : plugins) {
       plugin.registerDialects(registry);
@@ -374,9 +345,6 @@ void init_triton_ir(py::module_ &m) {
     mlir::LLVM::registerInlinerInterface(registry);
     registerBuiltinDialectTranslation(registry);
     registerLLVMDialectTranslation(registry);
-    mlir::LLVM::registerInlinerInterface(registry);
-    context.appendDialectRegistry(registry);
-    context.loadAllAvailableDialects();
   });
 
   py::class_<Type>(m, "type")
@@ -455,7 +423,11 @@ void init_triton_ir(py::module_ &m) {
              }
              return py::none();
            })
-      .def("get_context", &Value::getContext)
+      .def("get_context",
+           [](Value &value) {
+             return PyMlirContext::forContext(wrap(value.getContext()))
+                 .releaseObject();
+           })
       .def("get_loc", &Value::getLoc)
       .def("set_loc", &Value::setLoc)
       .def("replace_all_uses_with",
@@ -612,8 +584,7 @@ void init_triton_ir(py::module_ &m) {
            })
       .def("verify",
            [](OpState &self) -> bool {
-             TritonSourceMgrDiagnosticHandler handler =
-                 setupTritonDiagnosticHandler(self.getContext());
+             TritonSourceMgrDiagnosticHandler handler(self.getContext());
              return succeeded(verify(self.getOperation()));
            })
       .def(
@@ -702,6 +673,15 @@ void init_triton_ir(py::module_ &m) {
   // dynamic_attr is used to transfer ownership of the MLIR context to the
   // module
   py::class_<ModuleOp, OpState>(m, "module", py::dynamic_attr())
+      .def_prop_ro(
+          "operation",
+          [](ModuleOp &mod) {
+            using mlir::python::MLIR_BINDINGS_PYTHON_DOMAIN::PyOperation;
+            return PyOperation::forOperation(
+                       PyMlirContext::forContext(wrap(mod.getContext())),
+                       wrap(mod.getOperation()), py::cast(&mod, ret::reference))
+                .releaseObject();
+          })
       .def("dump", &ModuleOp::dump)
       .def("str",
            [](ModuleOp &self) -> std::string {
@@ -791,24 +771,27 @@ void init_triton_ir(py::module_ &m) {
              self.walk(fn);
            });
 
-  m.def("make_attr", [](const std::vector<int> &values, MLIRContext &context) {
-    return mlir::cast<Attribute>(DenseIntElementsAttr::get(
-        RankedTensorType::get({static_cast<int64_t>(values.size())},
-                              IntegerType::get(&context, 32)),
-        values));
-  });
+  m.def(
+      "make_attr",
+      [](const std::vector<int> &values, PyMlirContext &ctx) {
+        return mlir::cast<Attribute>(DenseIntElementsAttr::get(
+            RankedTensorType::get({static_cast<int64_t>(values.size())},
+                                  IntegerType::get(unwrap(ctx.get()), 32)),
+            values));
+      },
+      py::keep_alive<0, 2>());
 
   m.def(
       "parse_mlir_module",
-      [](const std::string &inputFilename, MLIRContext &context) {
+      [](const std::string &inputFilename, PyMlirContext &ctx) {
         // parse module
         OwningOpRef<ModuleOp> module =
-            parseSourceFile<ModuleOp>(inputFilename, &context);
+            parseSourceFile<ModuleOp>(inputFilename, unwrap(ctx.get()));
         if (!module)
           throw std::runtime_error("Parse MLIR file failed.");
         return module->clone();
       },
-      ret::move);
+      ret::move, py::keep_alive<0, 2>());
 
   m.def(
       "deduce_scale_factor",
@@ -858,14 +841,26 @@ void init_triton_ir(py::module_ &m) {
       .def("reset_type", &FuncOp::setType);
 
   py::class_<mlir::OpBuilder>(m, "op_builder", py::dynamic_attr())
-      .def(py::init<MLIRContext *>());
+      .def(
+          "__init__",
+          [](OpBuilder *self, PyMlirContext &ctx) {
+            new (self) OpBuilder(unwrap(ctx.get()));
+          },
+          py::keep_alive<1, 2>());
 
   py::class_<OpBuilder::InsertPoint>(m, "InsertPoint");
 
   py::class_<TritonOpBuilder> TritonOpBuilderBinding =
       py::class_<TritonOpBuilder>(m, "builder", py::dynamic_attr());
-  TritonOpBuilderBinding.def(py::init<MLIRContext *>())
-      .def("get_op_builder", &TritonOpBuilder::getBuilder, ret::reference)
+  TritonOpBuilderBinding
+      .def(
+          "__init__",
+          [](TritonOpBuilder *self, PyMlirContext &ctx) {
+            new (self) TritonOpBuilder(unwrap(ctx.get()));
+          },
+          py::keep_alive<1, 2>())
+      .def("get_op_builder", &TritonOpBuilder::getBuilder,
+           ret::reference_internal)
       .def("get_cache_policy",
            [](TritonOpBuilder &self, const std::string &cacheModifier,
               const std::string &evictionPolicy) -> Attribute {
@@ -880,10 +875,12 @@ void init_triton_ir(py::module_ &m) {
              return buildCachePolicy(self.getBuilder(), *modifier, *eviction);
            })
       // getters
-      .def("create_module",
-           [](TritonOpBuilder &self) -> ModuleOp {
-             return self.create<ModuleOp>();
-           })
+      .def(
+          "create_module",
+          [](TritonOpBuilder &self) -> ModuleOp {
+            return self.create<ModuleOp>();
+          },
+          py::keep_alive<0, 1>())
       // insertion block/point
       .def("set_insertion_point_to_start",
            [](TritonOpBuilder &self, Block &block) -> void {
@@ -1961,112 +1958,72 @@ void init_triton_ir(py::module_ &m) {
       "Given a path to a Triton extension, load it and create builder methods "
       "for each operation.");
 
-  py::class_<PassManager>(m, "pass_manager")
-      .def(py::init<MLIRContext *>())
-      .def("enable_debug",
-           [](PassManager &self) -> bool {
-             auto *context = self.getContext();
-             bool haveDump = ::triton::tools::getBoolEnv("MLIR_ENABLE_DUMP");
-             std::string funcToDump;
-             if (!haveDump) {
-               funcToDump = triton::tools::getStrEnv("MLIR_ENABLE_DUMP");
-               bool isEnvValueBool =
-                   triton::tools::isEnvValueBool(funcToDump).has_value();
-               if (!funcToDump.empty() && !isEnvValueBool)
-                 haveDump = true;
-             }
-             if (haveDump) {
-               context->disableMultithreading();
-               auto printingFlags = getOpPrintingFlags();
-               auto printAlways = [funcToDump](Pass *, Operation *op) -> bool {
-                 if (funcToDump.empty())
-                   return true;
-                 if (auto mod = dyn_cast<mlir::ModuleOp>(op)) {
-                   return mod.lookupSymbol(funcToDump);
-                 }
-                 if (auto func = dyn_cast<triton::FuncOp>(op)) {
-                   return SymbolTable::getSymbolName(func).getValue() ==
-                          funcToDump;
-                 }
+  m.def("enable_debug", [](MlirPassManager pm) -> bool {
+    auto &self = *unwrap(pm);
+    auto *context = self.getContext();
+    bool haveDump = ::triton::tools::getBoolEnv("MLIR_ENABLE_DUMP");
+    std::string funcToDump;
+    if (!haveDump) {
+      funcToDump = triton::tools::getStrEnv("MLIR_ENABLE_DUMP");
+      bool isEnvValueBool =
+          triton::tools::isEnvValueBool(funcToDump).has_value();
+      if (!funcToDump.empty() && !isEnvValueBool)
+        haveDump = true;
+    }
+    if (haveDump) {
+      context->disableMultithreading();
+      auto printingFlags = getOpPrintingFlags();
+      auto printAlways = [funcToDump](Pass *, Operation *op) -> bool {
+        if (funcToDump.empty())
+          return true;
+        if (auto mod = dyn_cast<mlir::ModuleOp>(op)) {
+          return mod.lookupSymbol(funcToDump);
+        }
+        if (auto func = dyn_cast<triton::FuncOp>(op)) {
+          return SymbolTable::getSymbolName(func).getValue() == funcToDump;
+        }
 
-                 return false;
-               };
-               self.enableIRPrinting(
-                   /*shouldPrintBeforePass=*/printAlways,
-                   /*shouldPrintAfterPass=*/printAlways,
-                   /*printModuleScope=*/true,
-                   /*printAfterOnlyOnChange=*/false,
-                   /*printAfterOnlyOnFailure*/ true,
-                   ::mlir::triton::tools::mlirDumpsOrDbgs(), printingFlags);
-             }
-             return haveDump;
-           })
-      .def("get_pipeline_str",
-           [](PassManager &self) {
-             std::string str;
-             llvm::raw_string_ostream os(str);
-             self.printAsTextualPipeline(os);
-             return str;
-           })
+        return false;
+      };
+      self.enableIRPrinting(
+          /*shouldPrintBeforePass=*/printAlways,
+          /*shouldPrintAfterPass=*/printAlways,
+          /*printModuleScope=*/true,
+          /*printAfterOnlyOnChange=*/false,
+          /*printAfterOnlyOnFailure*/ true,
+          ::mlir::triton::tools::mlirDumpsOrDbgs(), printingFlags);
+    }
+    return haveDump;
+  });
+
+  py::class_<TritonSourceMgrDiagnosticHandler>(m, "_SourceDiagnostics")
       .def(
-          "run",
-          [](PassManager &self, ModuleOp &mod, std::string repro_pipeline_tag) {
-            // TODO: maybe dump module to file and print error for better
-            // diagnostics
-
-            auto *context = mod.getContext();
-            if (::triton::tools::getBoolEnv("MLIR_DISABLE_MULTITHREADING"))
-              context->disableMultithreading();
-
-            auto reproducerPath =
-                triton::tools::getStrEnv("TRITON_REPRODUCER_PATH");
-            if (!reproducerPath.empty()) {
-              if (reproducerPath != "-") {
-                std::string repro_suffix =
-                    "." + repro_pipeline_tag + ".repro.mlir";
-                reproducerPath += repro_suffix;
-              }
-              auto anchorName = self.getOpAnchorName();
-              auto passes = self.getPasses();
-              Operation *op = mod.getOperation();
-              // Save a reproducer for the current pass manager invocation
-              // immediately.
-              makeReproducer(anchorName, passes, op, reproducerPath);
-              // But if the pass manager crashes, attempt to generate a local
-              // reproducer instead.
-              context->disableMultithreading();
-              self.enableCrashReproducerGeneration(reproducerPath,
-                                                   /*genLocalReproducer=*/true);
-            } else {
-              self.enableCrashReproducerGeneration(makeConsoleReproducer());
-            }
-
-            if (triton::tools::getBoolEnv("TRITON_ENABLE_LLVM_DEBUG")) {
-              ::llvm::DebugFlag = true;
-            }
-
-            if (auto debugOnly =
-                    triton::tools::getStrEnv("TRITON_LLVM_DEBUG_ONLY");
-                !debugOnly.empty()) {
-              llvm::SmallVector<std::string, 3> storage;
-              llvm::SmallVector<const char *, 3> debugTypes =
-                  parseCommaSeparatedValues(debugOnly, storage);
-              ::llvm::DebugFlag = true;
-              using namespace llvm;
-              setCurrentDebugTypes(debugTypes.data(), debugTypes.size());
-            }
-
-            bool haveTiming = ::triton::tools::getBoolEnv("MLIR_ENABLE_TIMING");
-            if (haveTiming) {
-              self.enableTiming();
-            }
-
-            TritonSourceMgrDiagnosticHandler diagHandler =
-                setupTritonDiagnosticHandler(context);
-            if (failed(self.run(mod.getOperation())))
-              throw std::runtime_error("PassManager::run failed");
+          "__init__",
+          [](TritonSourceMgrDiagnosticHandler *self, PyMlirContext &ctx) {
+            new (self) TritonSourceMgrDiagnosticHandler(unwrap(ctx.get()));
           },
-          py::call_guard<py::gil_scoped_release>());
+          py::keep_alive<1, 2>());
+
+  m.def("enable_reproducer", [](MlirPassManager pm, ModuleOp &mod,
+                                const std::string &stage) {
+    auto &manager = *unwrap(pm);
+    if (manager.getContext() != mod.getContext())
+      throw py::value_error("PassManager and module must share a context");
+
+    auto path = triton::tools::getStrEnv("TRITON_REPRODUCER_PATH");
+    if (path.empty()) {
+      manager.enableCrashReproducerGeneration(makeConsoleReproducer());
+      return;
+    }
+    if (path != "-")
+      path += "." + stage + ".repro.mlir";
+
+    // Save the complete pipeline now and a local reproducer if a pass crashes.
+    makeReproducer(manager.getOpAnchorName(), manager.getPasses(),
+                   mod.getOperation(), path);
+    mod.getContext()->disableMultithreading();
+    manager.enableCrashReproducerGeneration(path, /*genLocalReproducer=*/true);
+  });
 }
 
 namespace {

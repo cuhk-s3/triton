@@ -1,5 +1,6 @@
-from triton.backends.compiler import BaseBackend, GPUTarget, Language
-from triton._C.libtriton import ir, passes, llvm, nvidia
+from triton.backends.compiler import BaseBackend, GPUTarget, Language, enable_debug, load_dialects, source_diagnostics
+from triton._C.mlir.passmanager import PassManager
+from triton._C.libtriton import ir, llvm, nvidia
 from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
 from triton.runtime.errors import PTXASError
@@ -278,23 +279,20 @@ class CUDABackend(BaseBackend):
         return {"triton.language.extra.libdevice": libdevice}
 
     def load_dialects(self, ctx):
-        nvidia.load_dialects(ctx)
+        load_dialects(ctx, ir, nvidia)
         instrument(ctx, point="load-dialects")
 
     @staticmethod
     def make_ttir(mod, metadata, opt, capability):
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
-        passes.common.add_inliner(pm)
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
+        pm.add("inline")
         if capability // 10 < 9:
-            passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
-        passes.common.add_canonicalizer(pm)
-        passes.ttir.add_combine(pm)
-        passes.ttir.add_reorder_broadcast(pm)
-        passes.common.add_cse(pm)
-        passes.common.add_symbol_dce(pm)
-        passes.ttir.add_loop_unroll(pm)
-        pm.run(mod, 'make_ttir')
+            pm.add("triton-rewrite-tensor-descriptor-to-pointer")
+        pm.add("canonicalize,triton-combine,triton-reorder-broadcast,cse,symbol-dce,triton-loop-unroll")
+        ir.enable_reproducer(pm, mod, 'make_ttir')
+        with source_diagnostics(mod.context):
+            pm.run(mod.operation)
         return mod
 
     @staticmethod
@@ -303,113 +301,92 @@ class CUDABackend(BaseBackend):
         if opt.maxnreg is not None:
             mod.set_attr("ttg.maxnreg", ir.builder(mod.context).get_int32_attr(opt.maxnreg))
 
-        pm = ir.pass_manager(mod.context)
-        dump_enabled = pm.enable_debug()
+        pm = PassManager(context=mod.context)
+        dump_enabled = enable_debug(pm, mod.context)
         emuTF32 = (capability // 10 >= 8)
-        passes.ttir.add_convert_to_ttgpuir(pm, f"cuda:{capability}", opt.num_warps, 32, opt.num_ctas)
+        pipeline_opts = f"{{num-stages={opt.num_stages} dump-intermediate-steps={dump_enabled}}}"
+        pm.add(f"convert-triton-to-tritongpu{{target=cuda:{capability} num-warps={opt.num_warps} "
+               f"threads-per-warp=32 num-ctas={opt.num_ctas}}}")
         if opt.clc:
-            nvidia.passes.ttnvgpuir.add_to_clc(pm)
+            pm.add("triton-nvidia-gpu-to-clc")
         # optimize TTGIR
-        passes.ttgpuir.add_coalesce(pm)
-        passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
-        nvidia.passes.ttnvgpuir.add_assign_cga_layouts(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
-        nvidia.passes.ttnvgpuir.add_optimize_cta_locality(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
-        passes.ttgpuir.add_optimize_thread_locality(pm)
-        passes.ttgpuir.add_accelerate_matmul(pm)
-        nvidia.passes.ttnvgpuir.add_check_matmul_two_cta(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
-        passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
-        nvidia.passes.ttnvgpuir.add_optimize_descriptor_encoding(pm)
-        passes.ttir.add_loop_aware_cse(pm)
+        pm.add("tritongpu-coalesce")
+        pm.add(f"tritongpu-F32DotTC{{emu-tf32={emuTF32}}}")
+        pm.add("triton-nvidia-gpu-assign-cga-layouts,tritongpu-remove-layout-conversions")
+        pm.add("triton-nvidia-gpu-optimize-cta-locality,tritongpu-remove-layout-conversions")
+        pm.add("tritongpu-optimize-thread-locality,tritongpu-accelerate-matmul")
+        pm.add("triton-nvidia-check-matmul-two-cta,tritongpu-remove-layout-conversions")
+        pm.add(f"tritongpu-optimize-dot-operands{{hoist-layout-conversion={capability >= 80}}}")
+        pm.add("triton-nvidia-optimize-descriptor-encoding,triton-loop-aware-cse")
         if capability // 10 in [8, 9]:
-            passes.ttgpuir.add_fuse_nested_loops(pm)
-            passes.common.add_canonicalizer(pm)
-            passes.ttir.add_triton_licm(pm)
-            passes.common.add_canonicalizer(pm)
-            passes.ttgpuir.add_combine_tensor_select_and_if(pm)
-            nvidia.passes.hopper.add_hopper_warpspec(pm, opt.num_stages, dump_enabled)
-            passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
-            passes.ttgpuir.add_schedule_loops(pm)
-            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
+            pm.add("tritongpu-fuse-nested-loops,canonicalize,triton-licm,canonicalize")
+            pm.add("tritongpu-combine-tensor-select-and-if")
+            pm.add(f"nvgpu-warp-specialization{pipeline_opts}")
+            pm.add(f"tritongpu-assign-latencies{{num-stages={opt.num_stages}}}")
+            pm.add("tritongpu-schedule-loops")
+            pm.add(f"tritongpu-pipeline{pipeline_opts}")
         elif capability // 10 >= 10:
-            passes.ttgpuir.add_fuse_nested_loops(pm)
-            passes.common.add_canonicalizer(pm)
-            passes.ttir.add_triton_licm(pm)
-            passes.ttgpuir.add_optimize_accumulator_init(pm)
-            passes.ttgpuir.add_hoist_tmem_alloc(pm, False)
-            nvidia.passes.ttnvgpuir.add_promote_lhs_to_tmem(pm)
-            passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
-            passes.ttgpuir.add_schedule_loops(pm)
-            passes.ttgpuir.add_warp_specialize(pm, opt.num_stages)
-            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
-            passes.ttgpuir.add_optimize_partition_warps(pm)
-            passes.ttgpuir.add_combine_tensor_select_and_if(pm)
+            pm.add("tritongpu-fuse-nested-loops,canonicalize,triton-licm")
+            pm.add("tritongpu-optimize-accumulator-init")
+            pm.add("tritongpu-hoist-tmem-alloc{post-pipeline=false}")
+            pm.add("tritongpu-promote-lhs-to-tmem")
+            pm.add(f"tritongpu-assign-latencies{{num-stages={opt.num_stages}}}")
+            pm.add("tritongpu-schedule-loops")
+            pm.add(f"tritongpu-automatic-warp-specialization{{num-stages={opt.num_stages}}}")
+            pm.add(f"tritongpu-pipeline{pipeline_opts}")
+            pm.add("tritongpu-optimize-partition-warps,tritongpu-combine-tensor-select-and-if")
             # hoist again and allow hoisting out of if statements
-            passes.ttgpuir.add_hoist_tmem_alloc(pm, True)
-            nvidia.passes.ttnvgpuir.add_remove_tmem_tokens(pm)
+            pm.add("tritongpu-hoist-tmem-alloc{post-pipeline=true}")
+            pm.add("triton-nvidia-gpu-remove-tmem-tokens")
         else:
-            passes.ttir.add_triton_licm(pm)
-        passes.common.add_canonicalizer(pm)
-        passes.ttir.add_loop_aware_cse(pm)
+            pm.add("triton-licm")
+        pm.add("canonicalize,triton-loop-aware-cse")
         if capability // 10 == 8:
-            passes.ttgpuir.add_prefetch(pm)
-        passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
-        passes.ttgpuir.add_coalesce_async_copy(pm)
-        nvidia.passes.ttnvgpuir.add_optimize_tmem_layouts(pm)
-        nvidia.passes.ttnvgpuir.add_tmem_load_reduce(pm)
+            pm.add("tritongpu-prefetch")
+        pm.add(f"tritongpu-optimize-dot-operands{{hoist-layout-conversion={capability >= 80}}}")
+        pm.add("tritongpu-coalesce-async-copy")
+        pm.add("triton-nvidia-optimize-tmem-layouts,triton-nvidia-tmem-load-reduce")
         if capability // 10 >= 9:
-            nvidia.passes.ttnvgpuir.add_tma_lowering(pm)
+            pm.add("triton-nvidia-tma-lowering")
         if capability // 10 >= 10:
-            nvidia.passes.ttnvgpuir.add_lower_clc(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
-        nvidia.passes.ttnvgpuir.add_interleave_tmem(pm)
-        passes.ttgpuir.add_reduce_data_duplication(pm)
-        passes.ttgpuir.add_reorder_instructions(pm)
-        passes.ttir.add_loop_aware_cse(pm)
-        passes.common.add_symbol_dce(pm)
-        nvidia.passes.ttnvgpuir.add_fence_insertion(pm, capability)
-        nvidia.passes.ttnvgpuir.add_lower_mma(pm)
-        nvidia.passes.ttnvgpuir.add_hoist_mbarrier_lifecycle(pm, capability)
-        passes.common.add_sccp(pm)
-        passes.common.add_cse(pm)
-        passes.common.add_canonicalizer(pm)
+            pm.add("triton-nvidia-gpu-lower-clc")
+        pm.add("tritongpu-remove-layout-conversions,triton-nvidia-interleave-tmem")
+        pm.add("tritongpu-reduce-data-duplication,tritongpu-reorder-instructions")
+        pm.add("triton-loop-aware-cse,symbol-dce")
+        pm.add(f"triton-nvidia-gpu-fence-insertion{{compute-capability={capability}}}")
+        pm.add("triton-nvidia-mma-lowering")
+        pm.add(f"triton-nvidia-gpu-hoist-mbarrier-lifecycle{{compute-capability={capability}}}")
+        pm.add("sccp,cse,canonicalize")
         if is_enabled(opt, "fpsan"):
-            passes.ttgpuir.add_fp_sanitizer(pm, opt.fpsan_homomorphic_casts)
-            passes.ttgpuir.add_remove_layout_conversions(pm, True)
-            passes.common.add_canonicalizer(pm)
-            passes.common.add_cse(pm)
+            pm.add(f"tritoninstrument-fp-sanitizer{{homomorphic-casts={opt.fpsan_homomorphic_casts}}}")
+            pm.add("tritongpu-remove-layout-conversions{disable-remat-splitting=true}")
+            pm.add("canonicalize,cse")
 
-        pm.run(mod, 'make_ttgir')
+        ir.enable_reproducer(pm, mod, 'make_ttgir')
+        with source_diagnostics(mod.context):
+            pm.run(mod.operation)
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
     def gluon_to_ttgir(self, src, metadata, options, capability):
         mod = src
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
 
-        passes.gluon.add_inliner(pm)
-        passes.gluon.add_infer_coalesced_encodings(pm)
-        passes.gluon.add_resolve_auto_encodings(pm)
-        nvidia.passes.ttnvgpuir.add_tma_lowering(pm)
-        passes.gluon.add_canonicalizer(pm)
-        passes.common.add_sccp(pm)
-        passes.ttir.add_loop_aware_cse(pm)
-        passes.gluon.add_canonicalizer(pm)
-        passes.ttgpuir.add_combine_tensor_select_and_if(pm)
-        passes.common.add_symbol_dce(pm)
-        nvidia.passes.ttnvgpuir.add_check_matmul_two_cta(pm)
+        pm.add("gluon-inline,gluon-infer-coalesced-encodings,gluon-resolve-auto-encodings")
+        pm.add("triton-nvidia-tma-lowering")
+        pm.add("gluon-canonicalize,sccp,triton-loop-aware-cse,gluon-canonicalize")
+        pm.add("tritongpu-combine-tensor-select-and-if,symbol-dce,triton-nvidia-check-matmul-two-cta")
 
         if is_enabled(options, "fpsan"):
-            passes.ttgpuir.add_fp_sanitizer(pm, options.fpsan_homomorphic_casts)
+            pm.add(f"tritoninstrument-fp-sanitizer{{homomorphic-casts={options.fpsan_homomorphic_casts}}}")
         if any(is_enabled(options, mode) for mode in ["consan", "fpsan"]):
-            passes.ttgpuir.add_remove_layout_conversions(pm, True)
-            passes.common.add_canonicalizer(pm)
-            passes.common.add_cse(pm)
+            pm.add("tritongpu-remove-layout-conversions{disable-remat-splitting=true}")
+            pm.add("canonicalize,cse")
 
-        pm.run(mod, 'gluon_to_ttgir')
+        ir.enable_reproducer(pm, mod, 'gluon_to_ttgir')
+        with source_diagnostics(mod.context):
+            pm.run(mod.operation)
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
@@ -418,70 +395,70 @@ class CUDABackend(BaseBackend):
 
         mod = src
         # TritonGPU -> LLVM-IR (MLIR)
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
 
         if is_enabled(options, "gsan"):
             # GSan introduces layout conversions, so it must run before shared-memory allocation.
-            passes.ttgpuir.add_global_sanitizer(pm)
+            pm.add("tritoninstrument-global-sanitizer")
 
-        passes.ttgpuir.add_combine_tensor_select_and_if(pm)
-        passes.ttgpuir.add_allocate_warp_groups(pm, is_enabled(options, "consan"))
-        passes.convert.add_scf_to_cf(pm)
-        passes.gluon.add_inliner(pm)
-        if is_enabled(options, "consan"):
-            passes.ttgpuir.add_prepare_consan_captures(pm, "nvidia")
-        nvidia.passes.ttgpuir.add_allocate_shared_memory_nv(pm, capability, ptx_version)
-        nvidia.passes.ttnvgpuir.add_allocate_tensor_memory(pm)
+        pm.add("tritongpu-combine-tensor-select-and-if")
+        consan = is_enabled(options, "consan")
+        pm.add(f"tritongpu-allocate-warp-groups{{instrumented={consan}}}")
+        pm.add("convert-scf-to-cf,gluon-inline")
+        if consan:
+            pm.add("tritoninstrument-prepare-consan-captures{target=nvidia}")
+        target_opts = f"{{compute-capability={capability} ptx-version={ptx_version}}}"
+        pm.add(f"allocate-shared-memory-nv{target_opts}")
+        pm.add("triton-tensor-memory-allocation")
         # Instrumentation point here so an extension can override IRs above (e.g., ttir and ttgir).
         instrument(pm, point="ttgpuir-to-llvmir", context=mod.context)
-        nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, capability)
-        nvidia.passes.ttnvgpuir.add_tmem_barrier_insertion(pm)
-        nvidia.passes.ttgpuir.add_membar(pm, capability, ptx_version)
-        nvidia.passes.ttnvgpuir.add_tmem_wait_insertion(pm)
-        if is_enabled(options, "consan"):
-            passes.ttgpuir.add_concurrency_sanitizer(pm)
-            passes.gluon.add_canonicalizer(pm)
-            passes.common.add_cse(pm)
-        nvidia.passes.ttnvgpuir.add_cluster_barrier_mbar_allocator(pm)
-        passes.ttgpuir.add_allocate_global_scratch_memory(pm)
-        nvidia.passes.ttgpuir.add_to_llvmir(pm, capability, ptx_version)
-        nvidia.passes.ttnvgpuir.add_initialize_ws_cluster_barriers(pm, capability, ptx_version)
+        pm.add(f"triton-nvidia-gpu-proxy-fence-insertion{{compute-capability={capability}}}")
+        pm.add("triton-nvidia-gpu-tmem-barrier-insertion")
+        pm.add(f"triton-nvidia-gpu-membar{target_opts}")
+        pm.add("triton-nvidia-gpu-tmem-wait-insertion")
+        if consan:
+            pm.add("tritoninstrument-concurrency-sanitizer,gluon-canonicalize,cse")
+        pm.add("triton-nvidia-gpu-cluster-barrier-mbar-allocator")
+        pm.add("tritongpu-global-scratch-memory-allocation")
+        pm.add(f"convert-triton-gpu-to-llvm{target_opts}")
+        pm.add(f"initialize-ws-cluster-barriers{target_opts}")
         if options.min_shared_mem is not None:
-            nvidia.passes.ttgpuir.add_set_minimum_shared_memory(pm, options.min_shared_mem)
-        passes.ttgpuir.add_canonicalize_llvm_ir(pm)
-        passes.common.add_cse(pm)
+            pm.add(f"set-minimum-shared-memory{{minimum-size={options.min_shared_mem}}}")
+        pm.add("llvm.func(canonicalize-llvm-ir),cse")
         # Lower Proton segment values before warp specialization captures partition operands.
         instrument(pm, point="llvmir-to-llvm", context=mod.context)
-        nvidia.passes.ttnvgpuir.add_warp_specialize_to_llvm(pm)
-        nvidia.passes.ttnvgpuir.add_nvgpu_to_llvm(pm)
-        passes.common.add_canonicalizer(pm)
-        passes.common.add_cse(pm)
-        passes.common.add_symbol_dce(pm)
-        passes.convert.add_nvvm_to_llvm(pm)
+        pm.add("convert-warp-specialize-to-llvm,convert-nv-gpu-to-llvm")
+        pm.add("canonicalize,cse,symbol-dce,convert-nvvm-to-llvm")
 
         if not knobs.compilation.disable_line_info and not knobs.compilation.dump_ir_extract_di_local_variables:
-            passes.llvmir.add_di_scope(pm)
+            pm.add("enable-line-info")
 
-        pm.run(mod, 'make_llir')
+        ir.enable_reproducer(pm, mod, 'make_llir')
+        with source_diagnostics(mod.context):
+            pm.run(mod.operation)
 
         if knobs.compilation.dump_ir_extract_di_local_variables:
             # comments below on why separate it
             if not knobs.compilation.disable_line_info:
-                pm = ir.pass_manager(mod.context)
-                pm.enable_debug()
-                passes.llvmir.add_di_scope(pm)
-                pm.run(mod, 'make_llir.disable_line_info')
+                pm = PassManager(context=mod.context)
+                enable_debug(pm, mod.context)
+                pm.add("enable-line-info")
+                ir.enable_reproducer(pm, mod, 'make_llir.disable_line_info')
+                with source_diagnostics(mod.context):
+                    pm.run(mod.operation)
 
             # insert dbg intrinsic with several DI Attribute including source
             # var name and type info note: unknown reason for now, but this
             # pass and add_di_scope has to be run separately, otherwise if we
             # put them into previous pipline, it trigger a segmentfault without
             # any error message; could be due to a bug in mlir or pybind11
-            pm = ir.pass_manager(mod.context)
-            pm.enable_debug()
-            passes.llvmir.add_di_local_variable(pm)
-            pm.run(mod, 'make_llir.dump_ir_extract_di_local_variables')
+            pm = PassManager(context=mod.context)
+            enable_debug(pm, mod.context)
+            pm.add("extract-variable-info")
+            ir.enable_reproducer(pm, mod, 'make_llir.dump_ir_extract_di_local_variables')
+            with source_diagnostics(mod.context):
+                pm.run(mod.operation)
 
         # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
         llvm.init_targets()

@@ -9,7 +9,7 @@ from triton.compiler import ASTSource, make_backend
 from triton.backends.compiler import GPUTarget
 from triton.experimental.gluon import GluonASTSource
 from triton.runtime.jit import create_function_from_signature
-from triton._C.libtriton import ir
+from triton._C.mlir.ir import Context
 
 # ===-----------------------------------------------------------------------===#
 # filecheck_test
@@ -67,8 +67,7 @@ def run_parser(kernel_fn, args=(), kwargs={}, target=stub_target):
     source_cls = GluonASTSource if kernel_fn.is_gluon() else ASTSource
     src = source_cls(kernel_fn, signature, constexprs, attrs)
 
-    context = ir.context()
-    ir.load_dialects(context)
+    context = Context()
     backend.load_dialects(context)
 
     codegen_fns = backend.get_codegen_implementation(options)

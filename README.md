@@ -40,6 +40,9 @@ Binary wheels are available for CPython 3.10-3.14.
 
 # Install from source
 
+Set `LLVM_SYSPATH` to an SDK with MLIR Python binding sources before running
+these commands. See [Building with a custom LLVM](#building-with-a-custom-llvm).
+
 ```shell
 git clone https://github.com/triton-lang/triton.git
 cd triton
@@ -63,8 +66,63 @@ pip install -e .
 
 # Building with a custom LLVM
 
-Triton uses LLVM to generate code for GPUs and CPUs.  Normally, the Triton build
-downloads a prebuilt LLVM, but you can also build and use LLVM from source.
+The Triton Python extension requires LLVM with `MLIR_ENABLE_BINDINGS_PYTHON=ON`.
+The pinned prebuilt LLVM archive lacks the Python binding sources. Set
+`LLVM_SYSPATH` to a matching local SDK or build LLVM as described below.
+For a component-based SDK installation, include `mlir-python-sources`.
+
+Triton builds MLIR's Python core into `libtriton` so that both APIs share the same
+MLIR runtime. Use `from triton._C.mlir.ir import Context` for compiler contexts.
+The existing `triton._C.libtriton.ir.context` name aliases that class.
+
+The bundled MLIR bindings support dialect registration and textual pass
+pipelines. For example, to optimize TTIR in place:
+
+```python
+from triton._C.libtriton import ir, nvidia
+from triton._C.mlir.ir import Context, DialectRegistry
+from triton._C.mlir.passmanager import PassManager
+
+with Context() as ctx:
+    registry = DialectRegistry()
+    ir.register_dialects(registry)
+    nvidia.register_dialects(registry)
+    ctx.append_dialect_registry(registry)
+    ctx.load_all_available_dialects()
+    module = ir.parse_mlir_module("kernel.ttir", ctx)
+    pm = PassManager(context=ctx)
+    pm.add("canonicalize,triton-combine,cse")
+    pm.run(module.operation)
+```
+
+The compiler calls `backend.load_dialects(ctx)` before building or parsing IR.
+Backend implementations can register the core and target dialects together
+using `load_dialects(ctx, ir, nvidia)` from `triton.backends.compiler`, which
+performs the registry and loading steps above. Instrumentation can use the
+same helper to load additional dialects into an existing context.
+
+`module.operation` borrows the existing module. Keep the context alive while
+using the manager. Compiler stages use the same `pm.run()` call. To keep
+Triton's IR dumps, stage reproducers and source diagnostics in a custom stage,
+configure the manager before adding passes and enable the reproducer once
+the pipeline is complete.
+
+```python
+from triton.backends.compiler import enable_debug, source_diagnostics
+
+pm = PassManager(context=ctx)
+enable_debug(pm, ctx)
+pm.add("canonicalize,triton-combine,cse")
+ir.enable_reproducer(pm, module, "make_ttir")
+with source_diagnostics(ctx):
+    pm.run(module.operation)
+```
+
+Use the registered MLIR pass names in `pm.add()`. For example, replace
+`nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, capability)` with
+`pm.add(f"triton-nvidia-gpu-proxy-fence-insertion{{compute-capability={capability}}}")`.
+Use `pm.add("llvm.func(canonicalize-llvm-ir)")` for a pass nested under an
+LLVM function. Print `str(pm)` to inspect the complete pipeline and its options.
 
 LLVM does not have a stable API, so the Triton build will not work at an
 arbitrary LLVM version.
@@ -96,7 +154,8 @@ says:
        $ cd $HOME/llvm-project  # your clone of LLVM.
        $ mkdir build
        $ cd build
-       $ cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON ../llvm -DLLVM_ENABLE_PROJECTS="mlir;llvm;lld;clang" -DLLVM_TARGETS_TO_BUILD="host;NVPTX;AMDGPU"
+       $ python -m pip install nanobind==2.10.2 PyYAML typing_extensions
+       $ cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON ../llvm -DLLVM_ENABLE_PROJECTS="mlir;llvm;lld;clang" -DLLVM_TARGETS_TO_BUILD="host;NVPTX;AMDGPU" -DMLIR_ENABLE_BINDINGS_PYTHON=ON -DMLIR_PYTHON_STUBGEN_ENABLED=OFF
        $ ninja
 
 4. Grab a snack, this will take a while.

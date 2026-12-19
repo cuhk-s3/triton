@@ -103,9 +103,10 @@ jobs:
       run: |
         rpm --import https://packages.microsoft.com/keys/microsoft.asc
         dnf install --assumeyes https://packages.microsoft.com/config/rhel/8/packages-microsoft-prod.rpm
-        dnf install --assumeyes azure-cli llvm-toolset-20.1.8 python38-pip python38-devel git jq tar gzip
-        alternatives --set python3 /usr/bin/python3.8
-        echo "extra_cmake_flags=-DCMAKE_ASM_COMPILER=clang -DCMAKE_CXX_FLAGS=-Wno-everything -DPython3_EXECUTABLE=/usr/bin/python3.8 -DPython_EXECUTABLE=/usr/bin/python3.8" >> "$GITHUB_ENV"
+        dnf install --assumeyes azure-cli llvm-toolset-20.1.8 python3.11-pip python3.11-devel git jq tar gzip
+        python3.11 -m venv /tmp/llvm-python
+        echo "/tmp/llvm-python/bin" >> "$GITHUB_PATH"
+        echo "extra_cmake_flags=-DCMAKE_ASM_COMPILER=clang -DCMAKE_CXX_FLAGS=-Wno-everything" >> "$GITHUB_ENV"
 
     - name: Fetch LLVM Build Metadata
       shell: bash
@@ -113,6 +114,7 @@ jobs:
         if [[ "${{ matrix.package }}" == "llvm" ]]; then
           MANIFEST=llvm-build/cmake/llvm-build-info.json
           echo 'llvm_projects=mlir;llvm;lld;clang' >> "$GITHUB_ENV"
+          echo "LLVM_DISTRIBUTION_COMPONENTS=${LLVM_DISTRIBUTION_COMPONENTS};mlir-python-sources" >> "$GITHUB_ENV"
           echo 'llvm_targets=host;NVPTX;AMDGPU' >> "$GITHUB_ENV"
           echo 'llvm_build_utils=ON' >> "$GITHUB_ENV"
           echo 'llvm_include_tests=ON' >> "$GITHUB_ENV"
@@ -185,6 +187,9 @@ jobs:
       shell: bash
       run: |
         python3 -m pip install cmake ninja sccache
+        if [[ "${{ matrix.package }}" == "llvm" ]]; then
+          python3 -m pip install nanobind==2.10.2 PyYAML typing_extensions numpy ml_dtypes
+        fi
         mkdir -p ${{ env.SCCACHE_DIR }}
         rm -rf ${{ env.SCCACHE_DIR }}/*
 
@@ -218,7 +223,8 @@ jobs:
         -DLLVM_BUILD_UTILS=${{ env.llvm_build_utils }}
         -DLLVM_BUILD_TOOLS=ON
         -DLLVM_ENABLE_ASSERTIONS=ON
-        -DMLIR_ENABLE_BINDINGS_PYTHON=OFF
+        -DMLIR_ENABLE_BINDINGS_PYTHON=${{ matrix.package == 'llvm' && 'ON' || 'OFF' }}
+        -DMLIR_PYTHON_STUBGEN_ENABLED=OFF
         -DLLVM_ENABLE_PROJECTS="${{ env.llvm_projects }}"
         -DLLVM_DISTRIBUTION_COMPONENTS="${{ env.LLVM_DISTRIBUTION_COMPONENTS }}"
         -DLLVM_INSTALL_UTILS=${{ env.llvm_build_utils }}
@@ -244,7 +250,8 @@ jobs:
         -DLLVM_BUILD_UTILS=${{ env.llvm_build_utils }}
         -DLLVM_BUILD_TOOLS=ON
         -DLLVM_ENABLE_ASSERTIONS=ON
-        -DMLIR_ENABLE_BINDINGS_PYTHON=OFF
+        -DMLIR_ENABLE_BINDINGS_PYTHON=${{ matrix.package == 'llvm' && 'ON' || 'OFF' }}
+        -DMLIR_PYTHON_STUBGEN_ENABLED=OFF
         -DLLVM_ENABLE_PROJECTS="${{ env.llvm_projects }}"
         -DLLVM_DISTRIBUTION_COMPONENTS="${{ env.LLVM_DISTRIBUTION_COMPONENTS }}"
         -DLLVM_ENABLE_DIA_SDK=OFF

@@ -7,6 +7,7 @@ graft lib
 graft python/src
 graft python/test
 graft python/triton
+prune python/triton/_C/mlir
 graft test
 graft third_party
 graft unittest

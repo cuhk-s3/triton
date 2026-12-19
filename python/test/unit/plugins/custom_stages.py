@@ -1,4 +1,6 @@
 from triton._C.libtriton import ir, passes
+from triton._C.mlir.passmanager import PassManager
+from triton.backends.compiler import enable_debug, source_diagnostics
 import hashlib
 import pathlib
 
@@ -31,13 +33,15 @@ def inspect_stages_hook(self=None, stages=None, options=None, language=None, cap
 
     def make_ttir_wrapper(mod, metadata, opt, capability):
         mod = self.make_ttir(mod, metadata, opt, capability)
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
         if num_warps != 4:
             passes.plugin.add_plugin(pm, [str(num_warps)])
         else:
             passes.plugin.add_plugin(pm)
-        pm.run(mod, 'make_ttir_plugin')
+        ir.enable_reproducer(pm, mod, 'make_ttir_plugin')
+        with source_diagnostics(mod.context):
+            pm.run(mod.operation)
         return mod
 
     stages["ttir"] = lambda src, metadata: make_ttir_wrapper(src, metadata, options, capability)
@@ -53,10 +57,12 @@ def inspect_stages_hook_dialect(self=None, stages=None, options=None, language=N
 
     def make_ttgir_wrapper(mod, metadata, opt, capability):
         mod = self.make_ttgir(mod, metadata, opt, capability)
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
         passes.plugin.add_plugingpu_conversion(pm)
-        pm.run(mod, 'make_ttgir_plugin')
+        ir.enable_reproducer(pm, mod, 'make_ttgir_plugin')
+        with source_diagnostics(mod.context):
+            pm.run(mod.operation)
         return mod
 
     stages["ttgir"] = lambda src, metadata: make_ttgir_wrapper(src, metadata, options, capability)

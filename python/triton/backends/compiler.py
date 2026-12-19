@@ -1,8 +1,54 @@
 from abc import ABCMeta, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, Union
 from types import ModuleType
+
+from triton._C.libtriton import getenv, getenv_bool, ir
+from triton._C.mlir.ir import Context, DialectRegistry, MLIRError, _GlobalDebug
+from triton._C.mlir.passmanager import PassManager
+
+
+def load_dialects(context: Context, *modules: ModuleType) -> None:
+    """Register all requested dialects before loading them into this context."""
+    registry = DialectRegistry()
+    for module in modules:
+        module.register_dialects(registry)
+    context.append_dialect_registry(registry)
+    context.load_all_available_dialects()
+
+
+def enable_debug(pm: PassManager, context: Context) -> bool:
+    """Configure MLIR and LLVM diagnostics and return whether IR dumps are enabled."""
+    if getenv_bool("MLIR_DISABLE_MULTITHREADING", False):
+        context.enable_multithreading(False)
+
+    debug_only = getenv("TRITON_LLVM_DEBUG_ONLY")
+    if debug_only or getenv("TRITON_ENABLE_LLVM_DEBUG", "").lower() in ("1", "on", "true"):
+        _GlobalDebug.flag = True
+    if debug_only:
+        _GlobalDebug.set_types(debug_only.split(","))
+    # Install IR printing before timing so dumps are excluded from pass times.
+    dump_enabled = ir.enable_debug(pm)
+    if getenv_bool("MLIR_ENABLE_TIMING", False):
+        pm.enable_timing()
+    return dump_enabled
+
+
+@contextmanager
+def source_diagnostics(context: Context):
+    """Forward MLIR errors to Triton's source handler for the duration of the scope."""
+    previous = context.emit_error_diagnostics
+    handler = ir._SourceDiagnostics(context)
+    try:
+        context.emit_error_diagnostics = True
+        yield
+    except MLIRError as error:
+        raise RuntimeError("PassManager::run failed") from error
+    finally:
+        context.emit_error_diagnostics = previous
+        del handler
 
 
 @dataclass(frozen=True)
@@ -61,7 +107,7 @@ class BaseBackend(metaclass=ABCMeta):
     @abstractmethod
     def load_dialects(self, context):
         """
-        Load additional MLIR dialects into the provided `context`
+        Load Triton and backend dialects into the provided `context`
         """
         raise NotImplementedError
 

@@ -1,5 +1,6 @@
-from triton.backends.compiler import BaseBackend, GPUTarget, Language
-from triton._C.libtriton import ir, passes, llvm, amd
+from triton.backends.compiler import BaseBackend, GPUTarget, Language, enable_debug, load_dialects, source_diagnostics
+from triton._C.mlir.passmanager import PassManager
+from triton._C.libtriton import ir, llvm, amd
 from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
 from dataclasses import dataclass
@@ -398,7 +399,7 @@ class HIPBackend(BaseBackend):
         return {"triton.language.extra.libdevice": libdevice}
 
     def load_dialects(self, ctx):
-        amd.load_dialects(ctx)
+        load_dialects(ctx, ir, amd)
         instrument(ctx, point="load-dialects")
 
     # is_within_2gb() needs to check for a torch subobject and this var tracks torch
@@ -441,112 +442,96 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_ttir(mod, metadata, options):
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
-        passes.common.add_inliner(pm)
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
+        pm.add("inline")
         if not amd.supports_tdm(options.arch):
-            passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
-        passes.common.add_canonicalizer(pm)
-        passes.ttir.add_combine(pm)
-        passes.ttir.add_reorder_broadcast(pm)
-        passes.common.add_cse(pm)
-        passes.ttir.add_triton_licm(pm)
-        passes.common.add_symbol_dce(pm)
-        passes.ttir.add_loop_unroll(pm)
-        pm.run(mod, 'make_ttir')
+            pm.add("triton-rewrite-tensor-descriptor-to-pointer")
+        pm.add("canonicalize,triton-combine,triton-reorder-broadcast,cse,triton-licm,symbol-dce,triton-loop-unroll")
+        ir.enable_reproducer(pm, mod, 'make_ttir')
+        with source_diagnostics(mod.context):
+            pm.run(mod.operation)
         return mod
 
     @staticmethod
     def make_ttgir(mod, metadata, options):
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
-        passes.ttir.add_convert_to_ttgpuir(pm, f"hip:{options.arch}", options.num_warps, options.warp_size,
-                                           options.num_ctas)
-        pm.run(mod, 'make_ttgir_early')
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
-        emuTF32 = False
-        passes.ttgpuir.add_coalesce(pm)
-        passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
-        passes.ttgpuir.add_optimize_thread_locality(pm)
-        amd.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
-        amd.passes.ttgpuir.add_optimize_epilogue(pm)
-        amd.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
-        amd.passes.ttgpuir.add_hoist_layout_conversions(pm)
-        amd.passes.ttgpuir.add_sink_layout_conversions(pm)
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
+        pm.add(f"convert-triton-to-tritongpu{{target=hip:{options.arch} num-warps={options.num_warps} "
+               f"threads-per-warp={options.warp_size} num-ctas={options.num_ctas}}}")
+        ir.enable_reproducer(pm, mod, 'make_ttgir_early')
+        with source_diagnostics(mod.context):
+            pm.run(mod.operation)
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
+        arch_opts = f"{{gfx-arch={options.arch}}}"
+        pm.add("tritongpu-coalesce,tritongpu-F32DotTC{emu-tf32=false}")
+        pm.add("tritongpu-remove-layout-conversions,tritongpu-optimize-thread-locality")
+        pm.add(f"tritonamdgpu-accelerate-matmul{{gfx-arch={options.arch} "
+               f"matrix-instruction-size={options.matrix_instr_nonkdim} kPack={options.kpack}}}")
+        pm.add("tritongpu-remove-layout-conversions,tritonamdgpu-optimize-epilogue")
+        pm.add(f"tritonamdgpu-optimize-dot-operands{arch_opts}")
+        pm.add("tt.func(tritonamdgpu-hoist-layout-conversions)")
+        pm.add("tt.func(tritonamdgpu-sink-layout-conversions)")
 
-        passes.ttgpuir.add_fuse_nested_loops(pm)
-        passes.common.add_canonicalizer(pm)
-        passes.ttir.add_triton_licm(pm)
-        passes.common.add_canonicalizer(pm)
+        pm.add("tritongpu-fuse-nested-loops,canonicalize,triton-licm,canonicalize")
 
         use_async_copy = is_async_copy_enabled(options.base_arch)
         use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy)
-        amd.passes.ttgpuir.add_optimize_descriptor_encoding(pm)
-        amd.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
-        amd.passes.ttgpuir.add_pipeline(pm, use_async_copy, use_block_pingpong)
+        pm.add("tritonamdgpu-optimize-descriptor-encoding")
+        pm.add(f"tritonamdgpu-schedule-loops{{num_stages={options.num_stages}}}")
+        pm.add(f"tritonamdgpu-pipeline{{use_async_copy={use_async_copy} use_pingpong={use_block_pingpong}}}")
         if use_async_copy:
-            amd.passes.ttgpuir.add_coalesce_async_copy(pm, options.arch)
-        amd.passes.ttgpuir.add_convert_to_tensor_ops(pm)
-        passes.common.add_canonicalizer(pm)
-        passes.ttgpuir.add_remove_layout_conversions(pm)
-        passes.ttgpuir.add_reduce_data_duplication(pm)
+            pm.add(f"tritonamdgpu-coalesce-async-copy{arch_opts}")
+        pm.add("tritonamdgpu-convert-tensor-ops,canonicalize")
+        pm.add("tritongpu-remove-layout-conversions,tritongpu-reduce-data-duplication")
         if is_in_thread_transpose_enabled(options.arch):
-            amd.passes.ttgpuir.add_in_thread_transpose(pm)
-            passes.ttgpuir.add_remove_layout_conversions(pm)
-        amd.passes.ttgpuir.add_move_up_prologue_loads(pm)
+            pm.add("tt.func(tritonamdgpu-in-thread-transpose)")
+            pm.add("tritongpu-remove-layout-conversions")
+        pm.add("tt.func(tritonamdgpu-move-up-prologue-loads)")
         if use_block_pingpong and options.num_stages > 1:
-            amd.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
+            pm.add(f"tritonamdgpu-block-pingpong{{num-stages={options.num_stages}}}")
 
         if knobs.amd.use_buffer_ops:
-            amd.passes.ttgpuir.add_canonicalize_pointers(pm)
-            passes.common.add_canonicalizer(pm)
-            amd.passes.ttgpuir.add_convert_to_buffer_ops(
-                pm,
-                options.arch,
-                knobs.amd.use_buffer_atomics,
-                knobs.amd.buffer_ops_analyze_small_tensor_range,
-            )
-            amd.passes.ttgpuir.add_optimize_buffer_op_ptr(pm)
+            pm.add("tt.func(tritonamdgpu-canonicalize-pointers)")
+            pm.add("canonicalize")
+            pm.add(f"tritonamdgpu-convert-buffer-ops{{gfx-arch={options.arch} "
+                   f"allow-buffer-atomics={knobs.amd.use_buffer_atomics} "
+                   f"analyze-small-tensor-ofst={knobs.amd.buffer_ops_analyze_small_tensor_range}}}")
+            pm.add("tt.func(tritonamdgpu-optimize-buffer-op-ptr)")
 
-        amd.passes.ttgpuir.add_fold_true_cmpi(pm)
-        amd.passes.ttgpuir.add_prepare_if_combining(pm)
-        passes.common.add_canonicalizer(pm)
-        passes.common.add_cse(pm)
-        passes.common.add_symbol_dce(pm)
+        pm.add("tritonamdgpu-fold-true-cmpi")
+        pm.add("tt.func(tritonamdgpu-prepare-if-combining)")
+        pm.add("canonicalize,cse,symbol-dce")
         if is_enabled(options, "fpsan") and is_fpsan_supported(options.base_arch):
-            amd.passes.ttgpuir.add_fp_sanitizer(pm)
-            passes.ttgpuir.add_fp_sanitizer(pm, options.fpsan_homomorphic_casts)
-        pm.run(mod, 'make_ttgir')
+            pm.add("tritonamdgpu-fp-sanitizer")
+            pm.add(f"tritoninstrument-fp-sanitizer{{homomorphic-casts={options.fpsan_homomorphic_casts}}}")
+        ir.enable_reproducer(pm, mod, 'make_ttgir')
+        with source_diagnostics(mod.context):
+            pm.run(mod.operation)
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
     @staticmethod
     def gluon_to_ttgir(src, metadata, options):
         mod = src
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
 
-        passes.gluon.add_inliner(pm)
-        passes.gluon.add_infer_coalesced_encodings(pm)
-        passes.gluon.add_resolve_auto_encodings(pm)
-        passes.common.add_sccp(pm)
-        passes.ttir.add_loop_aware_cse(pm)
-        passes.gluon.add_canonicalizer(pm)
-        passes.ttir.add_loop_unroll(pm)
-        passes.ttgpuir.add_combine_tensor_select_and_if(pm)
+        pm.add("gluon-inline,gluon-infer-coalesced-encodings,gluon-resolve-auto-encodings")
+        pm.add("sccp,triton-loop-aware-cse,gluon-canonicalize,triton-loop-unroll")
+        pm.add("tritongpu-combine-tensor-select-and-if")
         if is_enabled(options, "fpsan") and is_fpsan_supported(options.base_arch):
-            passes.common.add_symbol_dce(pm)
-        amd.passes.ttgpuir.add_warp_pipeline(pm)
-        passes.ttgpuir.add_allocate_warp_groups(pm)
+            pm.add("symbol-dce")
+        pm.add("tritonamdgpu-warp-pipeline,tritongpu-allocate-warp-groups")
 
         if is_enabled(options, "fpsan") and is_fpsan_supported(options.base_arch):
-            amd.passes.ttgpuir.add_fp_sanitizer(pm)
-            passes.ttgpuir.add_fp_sanitizer(pm, options.fpsan_homomorphic_casts)
+            pm.add("tritonamdgpu-fp-sanitizer")
+            pm.add(f"tritoninstrument-fp-sanitizer{{homomorphic-casts={options.fpsan_homomorphic_casts}}}")
 
-        pm.run(mod, 'gluon_to_ttgir')
+        ir.enable_reproducer(pm, mod, 'gluon_to_ttgir')
+        with source_diagnostics(mod.context):
+            pm.run(mod.operation)
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
@@ -554,26 +539,23 @@ class HIPBackend(BaseBackend):
     def make_llir(src, metadata, options):
         mod = src
         # TritonGPU -> LLVM-IR (MLIR)
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
-        amd.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
-        amd.passes.ttgpuir.add_warp_pipeline_conversion(pm, options.arch)
-        passes.convert.add_scf_to_cf(pm)
-        passes.gluon.add_inliner(pm)
-        passes.convert.add_index_to_llvmir(pm)
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
+        arch_opts = f"{{gfx-arch={options.arch}}}"
+        pm.add(f"tritonamdgpu-update-async-wait-count{arch_opts}")
+        pm.add(f"convert-warp-pipeline{arch_opts}")
+        pm.add("convert-scf-to-cf,gluon-inline,convert-index-to-llvm")
 
         # Reserve LDS space for ConSan captures before allocation computes offsets.
         if is_enabled(options, "consan") and is_consan_supported(options.base_arch):
-            passes.ttgpuir.add_prepare_consan_captures(pm, "amd")
-        amd.passes.ttgpuir.add_allocate_shared_memory(pm, options.arch)
+            pm.add("tritoninstrument-prepare-consan-captures{target=amd}")
+        pm.add(f"allocate-amdgpu-shared-memory{{arch={options.arch}}}")
         # Instrumentation point here so an extension can override IRs above (e.g., ttir and ttgir).
         instrument(pm, point="ttgpuir-to-llvmir", context=mod.context)
-        amd.passes.ttgpuir.add_membar(pm, options.arch)
+        pm.add(f"triton-amdgpu-membar{arch_opts}")
         if is_enabled(options, "consan") and is_consan_supported(options.base_arch):
-            passes.ttgpuir.add_concurrency_sanitizer(pm)
-            passes.gluon.add_canonicalizer(pm)
-            passes.common.add_cse(pm)
-        passes.ttgpuir.add_allocate_global_scratch_memory(pm)
+            pm.add("tritoninstrument-concurrency-sanitizer,gluon-canonicalize,cse")
+        pm.add("tritongpu-global-scratch-memory-allocation")
         ## __HIP_FTZ is used to control the denorm flushing behavior of exp2 op as follows:
         ## 1. If __HIP_FTZ = 1, exp2 flushes denorms in input and output regardless
         ##    of the value of kernel arg `allow_flush_denorm`.
@@ -582,44 +564,47 @@ class HIPBackend(BaseBackend):
         ## 3. __HIP_FTZ is default to 1 and not exposed as a kernel argument.
         ##    For now it is used as a controller for developers only.
         __HIP_FTZ = True
-        amd.passes.ttgpuir.add_to_llvmir(pm, options.arch, __HIP_FTZ)
+        llvm_opts = f"{{gfx-arch={options.arch} ftz={__HIP_FTZ}}}"
+        pm.add(f"convert-triton-amdgpu-to-llvm{llvm_opts}")
         # Lower Proton segment values before warp specialization captures partition operands.
         instrument(pm, point="llvmir-to-llvm", context=mod.context)
-        amd.passes.ttgpuir.add_warp_specialize_to_llvm(pm, options.arch)
-        passes.common.add_canonicalizer(pm)
-        passes.common.add_cse(pm)
+        pm.add(f"triton-amdgpu-convert-warp-specialize-to-llvm{arch_opts}")
+        pm.add("canonicalize,cse")
 
-        passes.convert.add_cf_to_llvmir(pm)
-        passes.convert.add_arith_to_llvmir(pm)
-        passes.common.add_canonicalizer(pm)
-        passes.common.add_cse(pm)
-        passes.common.add_symbol_dce(pm)
+        pm.add("convert-cf-to-llvm,convert-arith-to-llvm")
+        pm.add("canonicalize,cse,symbol-dce")
 
         if not knobs.compilation.disable_line_info and not knobs.compilation.dump_ir_extract_di_local_variables:
-            passes.llvmir.add_di_scope(pm)
+            pm.add("enable-line-info")
 
-        amd.passes.ttgpuir.add_builtin_func_to_llvmir(pm, options.arch, __HIP_FTZ)
+        pm.add(f"convert-builtin-func-to-llvm{llvm_opts}")
         # Cleanup leftover unrealized_conversion_casts before converted to LLVM.
-        passes.convert.add_reconcile_unrealized_casts(pm)
-        pm.run(mod, 'make_llir')
+        pm.add("reconcile-unrealized-casts")
+        ir.enable_reproducer(pm, mod, 'make_llir')
+        with source_diagnostics(mod.context):
+            pm.run(mod.operation)
 
         if knobs.compilation.dump_ir_extract_di_local_variables:
             # comments below on why separate it
             if not knobs.compilation.disable_line_info:
-                pm = ir.pass_manager(mod.context)
-                pm.enable_debug()
-                passes.llvmir.add_di_scope(pm)
-                pm.run(mod, 'make_llir.disable_line_info')
+                pm = PassManager(context=mod.context)
+                enable_debug(pm, mod.context)
+                pm.add("enable-line-info")
+                ir.enable_reproducer(pm, mod, 'make_llir.disable_line_info')
+                with source_diagnostics(mod.context):
+                    pm.run(mod.operation)
 
             # insert dbg intrinsic with several DI Attribute including source
             # var name and type info note: unknown reason for now, but this
             # pass and add_di_scope has to be run separately, otherwise if we
             # put them into previous pipline, it trigger a segmentfault without
             # any error message; could be due to a bug in mlir or pybind11
-            pm = ir.pass_manager(mod.context)
-            pm.enable_debug()
-            passes.llvmir.add_di_local_variable(pm)
-            pm.run(mod, 'make_llir.dump_ir_extract_di_local_variables')
+            pm = PassManager(context=mod.context)
+            enable_debug(pm, mod.context)
+            pm.add("extract-variable-info")
+            ir.enable_reproducer(pm, mod, 'make_llir.dump_ir_extract_di_local_variables')
+            with source_diagnostics(mod.context):
+                pm.run(mod.operation)
 
         # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
         llvm.init_targets()

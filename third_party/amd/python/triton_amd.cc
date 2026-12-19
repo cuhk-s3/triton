@@ -1,15 +1,14 @@
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "TritonAMDGPUToLLVM/Passes.h"
-#include "TritonAMDGPUTransforms/Passes.h"
+#include "TritonAMDGPUTransforms/RegisterPasses.h"
 #include "amd/include/hipblas_instance.h"
 #include "amd/include/hipblas_types.h"
 #include "dylib_utils.h"
 #include "lib/TritonAMDGPUToLLVM/TargetInfo.h"
 #include "lld/Common/Driver.h"
-#include "mlir/Pass/PassManager.h"
+#include "mlir/Bindings/Python/NanobindAdaptors.h"
+#include "mlir/CAPI/IR.h"
 #include "mlir/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.h"
-#include "passes.h"
-#include "triton/Dialect/TritonInstrument/Transforms/Passes.h"
 #include "triton/Tools/LLVMOptions.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/IR/Constants.h"
@@ -60,97 +59,6 @@ llvm::Triple getAMDTargetTriple(const std::string &arch) {
 
   return llvm::Triple(llvm::Triple::amdgpu, subArch, llvm::Triple::AMD,
                       llvm::Triple::AMDHSA);
-}
-
-void init_triton_amd_passes_ttgpuir(py::module_ &m) {
-  using namespace mlir::triton;
-  m.def("add_to_llvmir",
-        [](mlir::PassManager &pm, const std::string &arch, bool ftz) {
-          pm.addPass(createConvertTritonAMDGPUToLLVMPass(arch, ftz));
-        });
-  ADD_PASS_OPTION_WRAPPER_1("add_membar", createTritonAMDGPUMembar,
-                            const std::string &);
-  m.def("add_builtin_func_to_llvmir",
-        [](mlir::PassManager &pm, const std::string &arch, bool ftz) {
-          pm.addPass(createConvertBuiltinFuncToLLVMPass(arch, ftz));
-        });
-  m.def("add_prepare_consan_captures", [](mlir::PassManager &pm) {
-    mlir::triton::instrument::TritonInstrumentPrepareConSanCapturesOptions
-        options;
-    options.target = "amd";
-    pm.addPass(
-        mlir::triton::instrument::createTritonInstrumentPrepareConSanCaptures(
-            options));
-  });
-  ADD_PASS_OPTION_WRAPPER_1("add_allocate_shared_memory",
-                            mlir::triton::createAllocateAMDGPUSharedMemoryPass,
-                            const std::string &);
-  ADD_PASS_OPTION_WRAPPER_3("add_accelerate_matmul",
-                            mlir::createTritonAMDGPUAccelerateMatmul,
-                            const std::string, int, int);
-  ADD_PASS_WRAPPER_0("add_optimize_epilogue",
-                     mlir::createTritonAMDGPUOptimizeEpilogue);
-  ADD_PASS_WRAPPER_0("add_warp_pipeline", mlir::createTritonAMDGPUWarpPipeline);
-  ADD_PASS_OPTION_WRAPPER_1("add_warp_pipeline_conversion",
-                            mlir::triton::AMD::createConvertWarpPipelinePass,
-                            const std::string &);
-  ADD_PASS_OPTION_WRAPPER_1(
-      "add_optimize_dot_operands",
-      mlir::triton::amdgpu::createTritonAMDGPUOptimizeDotOperands,
-      const std::string &);
-  m.def("add_hoist_layout_conversions", [](mlir::PassManager &pm) {
-    pm.addNestedPass<mlir::triton::FuncOp>(
-        mlir::createTritonAMDGPUHoistLayoutConversions());
-  });
-  m.def("add_sink_layout_conversions", [](mlir::PassManager &pm) {
-    pm.addNestedPass<mlir::triton::FuncOp>(
-        mlir::createTritonAMDGPUSinkLayoutConversions());
-  });
-  m.def("add_prepare_if_combining", [](mlir::PassManager &pm) {
-    pm.addNestedPass<mlir::triton::FuncOp>(
-        mlir::createTritonAMDGPUPrepareIfCombining());
-  });
-  m.def("add_canonicalize_pointers", [](mlir::PassManager &pm) {
-    pm.addNestedPass<mlir::triton::FuncOp>(
-        mlir::createTritonAMDGPUCanonicalizePointers());
-  });
-  m.def("add_move_up_prologue_loads", [](mlir::PassManager &pm) {
-    pm.addNestedPass<mlir::triton::FuncOp>(
-        mlir::createTritonAMDGPUMoveUpPrologueLoads());
-  });
-  ADD_PASS_OPTION_WRAPPER_3("add_convert_to_buffer_ops",
-                            mlir::createTritonAMDGPUConvertToBufferOps,
-                            const std::string &, bool, bool);
-  ADD_FUNC_PASS_WRAPPER_0("add_optimize_buffer_op_ptr",
-                          mlir::createTritonAMDGPUOptimizeBufferOpPtr);
-  ADD_PASS_WRAPPER_0("add_fold_true_cmpi", mlir::createTritonAMDFoldTrueCmpI);
-  ADD_PASS_WRAPPER_0("add_fp_sanitizer", mlir::createTritonAMDGPUFpSanitizer);
-
-  ADD_PASS_OPTION_WRAPPER_1("add_block_pingpong",
-                            mlir::createTritonAMDGPUBlockPingpong, int32_t);
-  ADD_PASS_OPTION_WRAPPER_1("add_schedule_loops",
-                            mlir::createTritonAMDGPUScheduleLoops, int);
-  ADD_PASS_OPTION_WRAPPER_2("add_pipeline", mlir::createTritonAMDGPUPipeline,
-                            bool, bool);
-  ADD_PASS_OPTION_WRAPPER_1("add_coalesce_async_copy",
-                            mlir::createTritonAMDGPUCoalesceAsyncCopy,
-                            std::string);
-  ADD_PASS_OPTION_WRAPPER_1("add_update_async_wait_count",
-                            mlir::createTritonAMDGPUUpdateAsyncWaitCount,
-                            std::string);
-  ADD_PASS_WRAPPER_0("add_optimize_descriptor_encoding",
-                     mlir::createTritonAMDGPUOptimizeDescriptorEncoding);
-  ADD_PASS_WRAPPER_0("add_convert_to_tensor_ops",
-                     mlir::createTritonAMDGPUConvertToTensorOps);
-  mlir::registerConSanAMDHooks();
-  m.def("add_in_thread_transpose", [](mlir::PassManager &pm) {
-    pm.addNestedPass<mlir::triton::FuncOp>(
-        mlir::createTritonAMDGPUInThreadTranspose());
-  });
-  ADD_PASS_WRAPPER_1(
-      "add_warp_specialize_to_llvm",
-      mlir::triton::AMD::createTritonAMDGPUConvertWarpSpecializeToLLVMPass,
-      const std::string &);
 }
 
 void addControlConstant(llvm::Module *module, const char *name,
@@ -365,13 +273,12 @@ static std::optional<std::string> lldInvoke(const char *inPath,
 }
 
 void init_triton_amd(py::module_ &m) {
+  mlir::triton::amdgpu::registerTransforms();
+  mlir::triton::registerTritonAMDGPUToLLVMPasses();
   mlir::triton::AMD::registerTargetInfo();
+  mlir::registerConSanAMDHooks();
   m.doc() = "Python bindings to the AMD Triton backend";
   init_triton_amd_loader(m);
-
-  auto passes = m.def_submodule("passes");
-  auto ttgpuir_m = passes.def_submodule("ttgpuir");
-  init_triton_amd_passes_ttgpuir(ttgpuir_m);
 
   m.attr("CALLING_CONV_AMDGPU_KERNEL") =
       (unsigned)llvm::CallingConv::AMDGPU_KERNEL;
@@ -379,13 +286,11 @@ void init_triton_amd(py::module_ &m) {
   m.def("get_target_triple",
         [](const std::string &arch) { return getAMDTargetTriple(arch).str(); });
 
-  m.def("load_dialects", [](mlir::MLIRContext &context) {
-    mlir::DialectRegistry registry;
+  m.def("register_dialects", [](MlirDialectRegistry handle) {
+    auto &registry = *unwrap(handle);
     registry.insert<mlir::triton::amdgpu::TritonAMDGPUDialect>();
     // registry.insert<mlir::ROCDL::ROCDLDialect>();
     mlir::registerROCDLDialectTranslation(registry);
-    context.appendDialectRegistry(registry);
-    context.loadAllAvailableDialects();
   });
 
   m.def("attach_target_triple",

@@ -5,8 +5,9 @@ from triton._C.libtriton import ir as triton_ir
 from triton._C.libtriton import proton as triton_proton
 from triton._C.libtriton import amd as triton_amd
 from triton._C.libtriton import nvidia as triton_nvidia
-from triton._C.libtriton import passes as triton_passes
+from triton._C.mlir.ir import Context
 from triton._C.libproton import proton as libproton
+from triton.backends.compiler import load_dialects
 from triton.compiler import LazyDict
 from triton._instrumentation import register_instrumentation, unregister_instrumentation
 from triton.runtime._allocation import set_profile_allocator, NullAllocator
@@ -136,31 +137,39 @@ class InstrumentationHook(Hook):
         backend_name = _get_backend_name()
 
         def to_llvmir_passes(pm):
-            is_long_clk = False if mode.Optimize.CLOCK32 in self.mode.optimizations else True
-            triton_proton.add_convert_proton_to_protongpu(pm, self.mode.metric_type, self.mode.sampling_strategy,
-                                                          self.mode.sampling_options, self.mode.granularity,
-                                                          self.mode.buffer_strategy, self.mode.buffer_type,
-                                                          self.mode.buffer_size, max_shared_mem,
-                                                          self.profile_buffer_size, self.profile_buffer_alignment,
-                                                          is_long_clk)
-            triton_passes.common.add_cse(pm)
+            config = self.mode
+            granularity = config.granularity.name.lower().replace("_", "-")
+            pm.add("convert-proton-to-protongpu{"
+                   f"metric-type={config.metric_type.name.lower()} "
+                   f"sampling-strategy={config.sampling_strategy.name.lower()} "
+                   f'sampling-options="{config.sampling_options}" '
+                   f"granularity={granularity} "
+                   f"buffer-strategy={config.buffer_strategy.name.lower()} "
+                   f"buffer-type={config.buffer_type.name.lower()} "
+                   f"buffer-size={config.buffer_size} max-shared-mem-size={max_shared_mem} "
+                   f"scratch-mem-size={self.profile_buffer_size} scratch-mem-alignment={self.profile_buffer_alignment} "
+                   f"clock-extension={mode.Optimize.CLOCK32 not in config.optimizations}"
+                   "},cse")
 
             if mode.Optimize.SCHED_STORES in self.mode.optimizations:
-                triton_proton.add_schedule_buffer_store(pm)
+                pm.add("proton-schedule-buffer-store")
 
-            triton_proton.add_allocate_proton_shared_memory(pm)
+            pm.add("allocate-proton-shared-memory")
 
             if mode.Optimize.SCHED_BARRIERS in self.mode.optimizations and backend_name == "amd":
-                triton_proton.add_sched_barriers(pm)
+                pm.add("add-sched-barriers")
 
         def to_llvm_passes(pm):
             if backend_name == "nvidia":
-                triton_proton.add_convert_proton_nvidia_gpu_to_llvm(pm)
+                pm.add("convert-proton-nvidia-gpu-to-llvm")
             elif backend_name == "amd":
                 arch = triton.runtime.driver.active.utils.get_device_properties(device)["arch"].split(":")[0]
-                triton_proton.add_convert_proton_amd_gpu_to_llvm(pm, arch)
+                pm.add(f"convert-proton-amd-gpu-to-llvm{{gfx-arch={arch}}}")
 
-        register_instrumentation(point="load-dialects", backend=backend_name, callback=triton_proton.load_dialects)
+        def load_proton_dialects(context):
+            load_dialects(context, triton_proton)
+
+        register_instrumentation(point="load-dialects", backend=backend_name, callback=load_proton_dialects)
         register_instrumentation(point="ttgpuir-to-llvmir", backend=backend_name, callback=to_llvmir_passes)
         register_instrumentation(point="llvmir-to-llvm", backend=backend_name, callback=to_llvm_passes)
         self._instrumentation_backend = backend_name
@@ -212,14 +221,9 @@ class InstrumentationHook(Hook):
         self.metadata_path[function] = metadata_path
 
         if ir_path:
-            context = triton_ir.context()
-            triton_ir.load_dialects(context)
-            backend_name = _get_backend_name()
-            if backend_name == "nvidia":
-                triton_nvidia.load_dialects(context)
-            elif backend_name == "amd":
-                triton_amd.load_dialects(context)
-            triton_proton.load_dialects(context)
+            context = Context()
+            backend = triton_nvidia if _get_backend_name() == "nvidia" else triton_amd
+            load_dialects(context, triton_ir, backend, triton_proton)
             module = triton_ir.parse_mlir_module(ir_path, context)
             module.context = context
 

@@ -7,9 +7,9 @@
 #include "Dialect/ProtonGPU/IR/Dialect.h"
 #include "Dialect/ProtonGPU/Transforms/Passes.h"
 #include "ir.h"
+#include "mlir/Bindings/Python/NanobindAdaptors.h"
+#include "mlir/CAPI/IR.h"
 #include "mlir/IR/Builders.h"
-#include "mlir/Pass/PassManager.h"
-#include "passes.h"
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
@@ -19,6 +19,11 @@ namespace py = nanobind;
 using namespace mlir::triton;
 
 void init_triton_proton(py::module_ &m) {
+  proton::registerProtonToProtonGPUPasses();
+  proton::gpu::registerProtonGPUPasses();
+  proton::gpu::registerProtonGPUToLLVMPasses();
+  proton::gpu::registerProtonNvidiaGPUToLLVMPasses();
+  proton::gpu::registerProtonAMDGPUToLLVMPasses();
   m.doc() = "Python bindings to the Proton backend";
 
   // Proton enums
@@ -54,13 +59,10 @@ void init_triton_proton(py::module_ &m) {
       .value("GLOBAL", proton::gpu::BufferType::GLOBAL)
       .export_values();
 
-  // Load proton dialects
-  m.def("load_dialects", [](mlir::MLIRContext &context) {
-    mlir::DialectRegistry registry;
+  m.def("register_dialects", [](MlirDialectRegistry handle) {
+    auto &registry = *unwrap(handle);
     registry.insert<proton::ProtonDialect>();
     registry.insert<proton::gpu::ProtonGPUDialect>();
-    context.appendDialectRegistry(registry);
-    context.loadAllAvailableDialects();
   });
 
   m.def("get_scope_id_names", [](mlir::ModuleOp &module) {
@@ -95,31 +97,4 @@ void init_triton_proton(py::module_ &m) {
       [](TritonOpBuilder &opBuilder, bool isStart, mlir::Value event) -> void {
         opBuilder.create<proton::EventOp>(isStart, event);
       });
-
-  m.def("add_convert_proton_to_protongpu",
-        [](mlir::PassManager &pm, proton::MetricType &metricType,
-           proton::SamplingStrategy samplingStrategy,
-           const std::string &samplingOptions,
-           proton::gpu::Granularity granularity,
-           proton::gpu::BufferStrategy bufferStrategy,
-           proton::gpu::BufferType bufferType, int32_t bufferSize,
-           int32_t maxSharedMemSize, int64_t profileScratchSize,
-           int32_t profileScratchAlignment, bool clkExt) {
-          pm.addPass(proton::createConvertProtonToProtonGPUPass(
-              metricType, samplingStrategy, samplingOptions, granularity,
-              bufferStrategy, bufferType, bufferSize, maxSharedMemSize,
-              profileScratchSize, profileScratchAlignment, clkExt));
-        });
-
-  ADD_PASS_WRAPPER_0("add_convert_proton_nvidia_gpu_to_llvm",
-                     proton::gpu::createConvertProtonNvidiaGPUToLLVMPass);
-  ADD_PASS_WRAPPER_1("add_convert_proton_amd_gpu_to_llvm",
-                     proton::gpu::createConvertProtonAMDGPUToLLVMPass,
-                     const std::string &);
-  ADD_PASS_WRAPPER_0("add_allocate_proton_shared_memory",
-                     proton::gpu::createAllocateProtonSharedMemoryPass);
-  ADD_PASS_WRAPPER_0("add_schedule_buffer_store",
-                     proton::gpu::createScheduleBufferStorePass);
-  ADD_PASS_WRAPPER_0("add_sched_barriers",
-                     proton::gpu::createAddSchedBarriersPass);
 }

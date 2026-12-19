@@ -2,6 +2,7 @@ from __future__ import annotations
 import hashlib
 import json
 from .._C.libtriton import get_cache_invalidating_env_vars, ir
+from .._C.mlir.ir import Context
 from ..backends import backends
 from ..backends.compiler import Language
 from ..backends.compiler import BaseBackend, GPUTarget
@@ -92,7 +93,6 @@ class IRSource:
         self.ext = path.suffix[1:]
         self.language = Language.GLUON if self.ext == "glir" else Language.TRITON
         self.src = path.read_text()
-        ir.load_dialects(context)
         backend.load_dialects(context)
 
         # We don't have a easy-to-use PTX parser that we can use, so keep that regex for now.
@@ -236,7 +236,7 @@ def compile(src, target=None, options=None, _env_vars=None):
     # create backend
     if ir_source:
         assert isinstance(src, str), "source must be either AST or a filepath"
-        context = ir.context()
+        context = Context()
         src = IRSource(src, context, backend)
 
     extra_options = src.parse_options()
@@ -294,11 +294,9 @@ def compile(src, target=None, options=None, _env_vars=None):
     if ir_source:
         first_stage += 1
 
-    # For IRSource, we have already grabbed the context + called both
-    # ir.load_dialects and backend.load_dialects.
+    # IRSource already initialized the context before parsing the input.
     if not isinstance(src, IRSource):
-        context = ir.context()
-        ir.load_dialects(context)
+        context = Context()
         backend.load_dialects(context)
 
     codegen_fns = backend.get_codegen_implementation(options)

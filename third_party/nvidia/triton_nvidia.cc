@@ -4,11 +4,11 @@
 #include "TritonNVIDIAGPUToLLVM/Passes.h"
 #include "cublas_instance.h"
 #include "lib/TritonNVIDIAGPUToLLVM/TargetInfo.h"
-#include "mlir/Pass/PassManager.h"
+#include "mlir/Bindings/Python/NanobindAdaptors.h"
+#include "mlir/CAPI/IR.h"
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "nvidia/hopper/include/Transforms/Passes.h"
 #include "nvidia/include/Dialect/NVWS/Transforms/Passes.h"
-#include "passes.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
 #include "llvm/IR/Constants.h"
@@ -126,128 +126,6 @@ public:
   void synchronize() { check(cuCtxSynchronize(), "cuCtxSynchronize"); }
 };
 
-void init_triton_nvidia_passes_ttgpuir(py::module_ &m) {
-  using namespace mlir::triton;
-  // TODO: it is weird to pass mlir::triton::NVVM here since the conversion is
-  // nvidia-specificontext
-  m.def("add_allocate_shared_memory_nv",
-        [](mlir::PassManager &pm, int32_t capability, int32_t ptxVersion) {
-          pm.addPass(mlir::triton::createAllocateSharedMemoryNvPass(
-              capability, ptxVersion));
-        });
-  m.def("add_set_minimum_shared_memory",
-        [](mlir::PassManager &pm, int32_t minimumSize) {
-          mlir::triton::SetMinimumSharedMemoryOptions options;
-          options.minimumSize = minimumSize;
-          pm.addPass(mlir::triton::createSetMinimumSharedMemory(options));
-        });
-  ADD_PASS_OPTION_WRAPPER_2("add_membar",
-                            mlir::triton::createTritonNvidiaGPUMembar, int32_t,
-                            int32_t);
-  m.def("add_to_llvmir",
-        [](mlir::PassManager &pm, int32_t capability, int32_t ptxVersion) {
-          pm.addPass(mlir::triton::createConvertTritonGPUToLLVMPass(
-              capability, ptxVersion));
-        });
-}
-
-std::unique_ptr<mlir::Pass>
-createTritonGPUFenceInsertionWrapper(int32_t capability) {
-  ttng::TritonGPUFenceInsertionOptions options;
-  options.computeCapability = capability;
-  return ttng::createTritonGPUFenceInsertion(options);
-}
-
-std::unique_ptr<mlir::Pass>
-createTritonGPUProxyFenceInsertionWrapper(int32_t capability) {
-  ttng::TritonGPUProxyFenceInsertionOptions options;
-  options.computeCapability = capability;
-  return ttng::createTritonGPUProxyFenceInsertion(options);
-}
-
-std::unique_ptr<mlir::Pass>
-createTritonNvidiaGPUHoistMBarrierLifecycleWrapper(int32_t capability) {
-  ttng::TritonNvidiaGPUHoistMBarrierLifecyclePassOptions options;
-  options.computeCapability = capability;
-  return ttng::createTritonNvidiaGPUHoistMBarrierLifecyclePass(options);
-}
-
-std::unique_ptr<mlir::Pass>
-createInitializeWSClusterBarriersWrapper(int32_t capability,
-                                         int32_t ptxVersion) {
-  mlir::triton::InitializeWSClusterBarriersOptions options;
-  options.computeCapability = capability;
-  options.ptxVersion = ptxVersion;
-  return mlir::triton::createInitializeWSClusterBarriers(options);
-}
-
-void init_triton_nvidia_passes_ttnvgpuir(py::module_ &m) {
-  ADD_PASS_WRAPPER_0("add_assign_cga_layouts",
-                     ttng::createTritonNvidiaGPUAssignCGALayoutsPass);
-  ADD_PASS_WRAPPER_0("add_optimize_cta_locality",
-                     ttng::createTritonNvidiaGPUOptimizeCTALocalityPass);
-  ADD_PASS_WRAPPER_0("add_to_clc", ttng::createTritonNvidiaGPUToCLCPass);
-  ADD_PASS_WRAPPER_0("add_lower_clc", ttng::createTritonNvidiaGPULowerCLCPass);
-  ADD_PASS_WRAPPER_1("add_fence_insertion",
-                     createTritonGPUFenceInsertionWrapper, int32_t);
-  ADD_PASS_WRAPPER_1("add_proxy_fence_insertion",
-                     createTritonGPUProxyFenceInsertionWrapper, int32_t);
-  ADD_PASS_WRAPPER_1("add_hoist_mbarrier_lifecycle",
-                     createTritonNvidiaGPUHoistMBarrierLifecycleWrapper,
-                     int32_t);
-  ADD_PASS_WRAPPER_0("add_tmem_barrier_insertion",
-                     ttng::createTritonNvidiaGPUTMemBarrierInsertionPass);
-  ADD_PASS_WRAPPER_0("add_tmem_wait_insertion",
-                     ttng::createTritonNvidiaGPUTMemWaitInsertionPass);
-  ADD_PASS_WRAPPER_0(
-      "add_cluster_barrier_mbar_allocator",
-      ttng::createTritonNvidiaGPUClusterBarrierMbarAllocatorPass);
-  ADD_PASS_WRAPPER_0("add_tmem_load_reduce",
-                     ttng::createTritonNvidiaGPUFuseTMEMLoadReducePass);
-  ADD_PASS_WRAPPER_0("add_tma_lowering",
-                     ttng::createTritonNvidiaGPUTMALoweringPass);
-  ADD_PASS_WRAPPER_0("add_promote_lhs_to_tmem",
-                     ttng::createTritonNvidiaGPUPromoteLHSToTMemPass);
-  ADD_PASS_WRAPPER_0("add_remove_tmem_tokens",
-                     ttng::createTritonNvidiaGPURemoveTMEMTokensPass);
-  ADD_PASS_WRAPPER_0("add_check_matmul_two_cta",
-                     ttng::createTritonNvidiaGPUCheckMatmulTwoCTAPass);
-  ADD_PASS_WRAPPER_0("add_nvgpu_to_llvm",
-                     mlir::triton::createConvertNVGPUToLLVM);
-  ADD_PASS_WRAPPER_2("add_initialize_ws_cluster_barriers",
-                     createInitializeWSClusterBarriersWrapper, int32_t,
-                     int32_t);
-  ADD_PASS_WRAPPER_0("add_warp_specialize_to_llvm",
-                     mlir::triton::createConvertWarpSpecializeToLLVM);
-  ADD_PASS_WRAPPER_0("add_allocate_tensor_memory",
-                     ttng::createTritonTensorMemoryAllocationPass);
-  ADD_PASS_WRAPPER_0("add_lower_mma",
-                     ttng::createTritonNvidiaGPUMMALoweringPass);
-  ADD_PASS_WRAPPER_0("add_optimize_descriptor_encoding",
-                     ttng::createTritonNvidiaGPUOptimizeDescriptorEncodingPass);
-  ADD_PASS_WRAPPER_0("add_optimize_tmem_layouts",
-                     ttng::createTritonNvidiaGPUOptimizeTMemLayoutsPass);
-  ADD_PASS_WRAPPER_0("add_interleave_tmem",
-                     ttng::createTritonNvidiaGPUInterleaveTMemPass);
-  ttng::registerConSanNVIDIAHooks();
-}
-
-void init_triton_nvidia_passes_nvws(py::module_ &m) {
-  ADD_PASS_WRAPPER_0("add_lower_warp_group",
-                     mlir::triton::createNVWSLowerWarpGroup);
-  ADD_PASS_WRAPPER_0("add_lower_aref", mlir::triton::createNVWSLowerAref);
-  ADD_PASS_WRAPPER_0("add_assign_stage_phase",
-                     mlir::triton::createNVWSAssignStagePhase);
-  ADD_PASS_WRAPPER_0("add_insert_tmem_aref",
-                     mlir::triton::createNVWSInsertTmemAref);
-}
-
-void init_triton_hopper_passes(py::module_ &m) {
-  // Meta's autoWS
-  ADD_PASS_OPTION_WRAPPER_2("add_hopper_warpspec",
-                            mlir::createNVGPUWarpSpecialization, int, bool);
-}
-
 void checkMatmulConstraints(const std::string &A_dtype,
                             const std::string &B_dtype,
                             const std::string &C_dtype,
@@ -299,26 +177,20 @@ void checkMatmulConstraints(const std::string &A_dtype,
 } // namespace
 
 void init_triton_nvidia(py::module_ &m) {
+  ttng::registerTritonNvidiaGPUPasses();
+  mlir::triton::registerTritonNVIDIAGPUToLLVMPasses();
+  mlir::triton::registerNVGPUToLLVMPasses();
+  mlir::triton::registerNVWSTransformsPasses();
+  mlir::registerNVHopperTransformsPasses();
   mlir::triton::NVIDIA::registerTargetInfo();
-  auto passes = m.def_submodule("passes");
-  auto nvws_m = passes.def_submodule("nvws");
-  init_triton_nvidia_passes_nvws(nvws_m);
-  auto ttgpuir_m = passes.def_submodule("ttgpuir");
-  init_triton_nvidia_passes_ttgpuir(ttgpuir_m);
-  auto ttnvgpuir_m = passes.def_submodule("ttnvgpuir");
-  init_triton_nvidia_passes_ttnvgpuir(ttnvgpuir_m);
-  auto hopper_m = passes.def_submodule("hopper");
-  init_triton_hopper_passes(hopper_m);
+  ttng::registerConSanNVIDIAHooks();
 
-  // load dialects
-  m.def("load_dialects", [](mlir::MLIRContext &context) {
-    mlir::DialectRegistry registry;
+  m.def("register_dialects", [](MlirDialectRegistry handle) {
+    auto &registry = *unwrap(handle);
     registry.insert<mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect,
                     mlir::triton::nvgpu::NVGPUDialect,
                     mlir::triton::nvws::NVWSDialect>();
     mlir::registerNVVMDialectTranslation(registry);
-    context.appendDialectRegistry(registry);
-    context.loadAllAvailableDialects();
   });
 
   // TODO: could be done in python if we had a generic interface to set metadata
