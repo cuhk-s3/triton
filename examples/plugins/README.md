@@ -234,141 +234,42 @@ This functionality can be toggled on and off by just commenting out this line in
 knobs.runtime.add_stages_inspection_hook = inspect_stages_hook
 without needing any core compiler changes or rebuilding Triton.
 
-## Example 3: Inserting a new pass into the compiler pipeline at an arbitrary point.
+## Example 3: Inserting a plugin pass into a CUDA pipeline
 
-Example 2 adds a pass at the end of the TTIR stage. To insert it immediately
-after loop unrolling in the CUDA pipeline, replace the hook in Example 2 with
-the following code.
+Use the kernel and plugin from Example 2. Replace its main block with
+the following code to insert the pass before loop unrolling. Export the
+defaults with the same target and compiler options used for the launch.
 
 ```python
-def inspect_stages_hook(self=None, stages=None, options=None, language=None, capability=None):
-    if all(arg is None for arg in (stages, options, language, capability)):
-        return get_key(), get_hash()
-    import importlib.util, inspect, sys, textwrap
-    module_name = 'dynamic_module'
-    spec = importlib.util.spec_from_loader(module_name, loader=None)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    stage_src = textwrap.dedent(inspect.getsource(self.make_ttir))
-    stage_src = ('from triton._C.libtriton import ir\n'
-                 'from triton._C.mlir.passmanager import PassManager\n'
-                 'from triton.backends.compiler import enable_debug, source_diagnostics\n' + stage_src)
-    stage_src = stage_src.replace("triton-loop-unroll", "triton-loop-unroll,tritongpu-plugin", 1)
-    exec(stage_src, module.__dict__)
-    make_lambda = lambda f: lambda src, metadata: f(src, metadata, options, capability)
-    stages["ttir"] = make_lambda(module.make_ttir)
-    return get_key(), get_hash()
+from triton.compiler import make_backend
+from triton.runtime import driver
+
+passes.plugin.extend_with(os.environ["TRITON_PLUGIN_PATHS"])
+backend = make_backend(driver.active.get_current_target())
+defaults = backend.get_default_pipeline()
+ttir = defaults["ttir"].replace(
+    "triton-loop-unroll", "tritongpu-plugin,triton-loop-unroll", 1
+)
+h = kernel[(1,)](BLOCK_SIZE=1024, pipeline={"ttir": ttir})
+print(h.asm["ttir"])
 ```
-Use `print(pm)` before `pm.run(mod.operation)` to inspect the registered pass names and options.
 
-## Example 4: Fully customizing the compiler pipeline with pass and op insertions at arbitrary locations
+## Example 4: Editing complete CUDA stages outside the compiler
 
-The first kernel saves the CUDA stages to `compiler_override.py`. The example
-inserts `tritongpu-plugin` before `triton-loop-unroll` in that file and runs the
-second kernel with the modified stages.
+Save the exported sequences as JSON, edit them and load them for another
+launch. Use the same target and options. Each supplied string replaces
+the entire main MLIR pass sequence, including required conversions.
 
-``` python
-import torch
-import os
-import hashlib
-import pathlib
-import sys
+```python
+import json
 
-import triton
-import triton.language as tl
-from triton._C.libtriton import ir, passes
-from triton import knobs
-import inspect
-from importlib.util import module_from_spec, spec_from_file_location
-
-from triton.backends.compiler import Language
-
-DEVICE = triton.runtime.driver.active.get_active_torch_device()
-
-
-@triton.jit
-def kernel1(BLOCK_SIZE: tl.constexpr):
-    return
-@triton.jit
-def kernel2(BLOCK_SIZE: tl.constexpr):
-    return
-
-def get_key():
-    return pathlib.Path(__file__).read_text()
-def get_hash():
-    return hashlib.sha256(get_key().encode('utf-8')).hexdigest()
-
-def dump_stages_hook(self=None, stages=None, options=None, language=None, capability=None):
-    if all(arg is None for arg in (stages, options, language, capability)):
-        return get_key(), get_hash()
-    source_code = "# This is generated from Triton compiler.py"
-    source_code = (
-        source_code
-        + "\n"
-        + "from triton._C.libtriton import ir\n"
-        + "from triton._C.mlir.passmanager import PassManager\n"
-        + "from triton.backends.compiler import enable_debug, source_diagnostics\n"
-        + "from triton._instrumentation import is_enabled"
-    )
-    source_code = source_code + "\n" + "class GPUOverrideBackend:"
-    source_code = source_code + "\n" + inspect.getsource(self.make_ttir)
-    source_code = source_code + "\n" + inspect.getsource(self.make_ttgir)
-
-    with open("compiler_override.py", "w") as file:
-        file.write(source_code)
-    return get_key(), get_hash()
-def override_stages(self=None, stages=None, options=None, language=None, capability=None):
-    if all(arg is None for arg in (stages, options, language, capability)):
-        return get_key(), get_hash()
-    if language != Language.TRITON:
-        return
-    full_name = "compiler_override.py"
-
-    print(f"\nOverriding compile pass stages with file {full_name}")
-    module_name = "triton_override_compiler_stages"
-    spec = (
-        spec_from_file_location(module_name, full_name)
-        if os.path.isfile(full_name)
-        else None
-    )
-    if not spec:
-        return
-
-    module = module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    if not hasattr(module, "GPUOverrideBackend"):
-        return
-    module = getattr(module, "GPUOverrideBackend")
-
-    has_func = lambda mod, name: hasattr(mod, name) and callable(getattr(mod, name))
-    make_lambda = lambda f: lambda src, metadata: f(src, metadata, options, capability)
-    if has_func(module, "make_ttir"):
-        stages["ttir"] = make_lambda(module.make_ttir)
-    if has_func(module, "make_ttgir"):
-        stages["ttgir"] = make_lambda(module.make_ttgir)
-    return get_key(), get_hash()
-
-if __name__ == '__main__':
-
-    size = 98432
-    x = torch.rand(size, device=DEVICE)
-    output = torch.empty_like(x)
-    n_elements = output.numel()
-    grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']), )
-
-    knobs.runtime.add_stages_inspection_hook = dump_stages_hook
-    h = kernel1[grid](BLOCK_SIZE=1024)
-    filename = "compiler_override.py"
-
-    with open(filename, "r") as infile:
-        source = infile.read()
-
-    with open(filename, "w") as outfile:
-        outfile.write(source.replace("triton-loop-unroll", "tritongpu-plugin,triton-loop-unroll", 1))
-    if "TRITON_PLUGIN_PATHS" in os.environ:
-        passes.plugin.extend_with(os.environ["TRITON_PLUGIN_PATHS"])
-        knobs.runtime.add_stages_inspection_hook = override_stages
-    h = kernel2[grid](BLOCK_SIZE=1024)
-    print(h.asm["ttgir"])
+path = pathlib.Path("pipeline.json")
+path.write_text(json.dumps(defaults, indent=2))
+# Edit pipeline.json before loading it in the next launch.
+pipeline = json.loads(path.read_text())
+h = kernel[(1,)](BLOCK_SIZE=1024, pipeline=pipeline)
 ```
+
+For Python callbacks that need direct access to the module, use the
+native stages hook in Example 2. It can also replace the PTX and cubin
+stages. See the [CUDA pipeline reference](../../docs/autodial/autodial.rst).

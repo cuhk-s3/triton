@@ -610,6 +610,11 @@ def _replace_jit_callables(obj):
 
 
 def compute_cache_key(kernel_key_cache, specialization, options):
+    if "pipeline" in options:
+        options = options.copy()
+        pipeline = options.pop("pipeline")
+        if pipeline:
+            options["pipeline"] = dict(sorted(pipeline.items()))
     key = (tuple(specialization), str(options))
     cache_key = kernel_key_cache.get(key, None)
     if cache_key is not None:

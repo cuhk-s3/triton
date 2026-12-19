@@ -1,11 +1,12 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language, enable_debug, load_dialects, source_diagnostics, module_int
+from triton._C.mlir.ir import Context
 from triton._C.mlir.passmanager import PassManager
 from triton._C.libtriton import ir, llvm, nvidia
 from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
 from triton.runtime.errors import PTXASError
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import functools
 from typing import Any, Dict, Tuple, Optional
 from types import ModuleType
@@ -148,8 +149,10 @@ class CUDAOptions:
     instrumentation_mode: str = ""
     fpsan_homomorphic_casts: bool = False
     min_shared_mem: Optional[int] = None
+    pipeline: dict[str, str] = field(default_factory=dict, hash=False)
 
     def __post_init__(self):
+        object.__setattr__(self, "pipeline", dict(sorted(self.pipeline.items())))
         default_libdir = Path(__file__).parent / 'lib'
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
         if not extern_libs.get('libdevice', None):
@@ -282,28 +285,56 @@ class CUDABackend(BaseBackend):
         load_dialects(ctx, ir, nvidia)
         instrument(ctx, point="load-dialects")
 
+    def get_default_pipeline(self, options=None, language=Language.TRITON) -> dict[str, str]:
+        """Return editable MLIR pass sequences for this target, ignoring pipeline overrides."""
+        opts = dict(options or {})
+        opts.pop("pipeline", None)
+        opt = self.parse_options(opts)
+        capability = self._parse_arch(opt.arch)
+        with Context() as context:
+            self.load_dialects(context)
+            pipeline = {}
+            if language == Language.TRITON:
+                pm = PassManager(context=context)
+                self._build_ttir_pipeline(pm, capability)
+                pipeline["ttir"] = str(pm)
+                pm = PassManager(context=context)
+                dump_enabled = enable_debug(pm, context)
+                self._build_ttgir_pipeline(pm, opt, capability, dump_enabled)
+                pipeline["ttgir"] = str(pm)
+            elif language == Language.GLUON:
+                pm = PassManager(context=context)
+                self._build_gluon_pipeline(pm, opt)
+                pipeline["gluon"] = str(pm)
+            pm = PassManager(context=context)
+            self._build_llir_pipeline(pm, opt, capability, context)
+            pipeline["llir"] = str(pm)
+            # PassManager.add expects the body of the outer any(...) operation anchor.
+            return {stage: text[4:-1] for stage, text in pipeline.items()}
+
     @staticmethod
-    def make_ttir(mod, metadata, opt, capability):
-        pm = PassManager(context=mod.context)
-        enable_debug(pm, mod.context)
+    def _build_ttir_pipeline(pm, capability):
         pm.add("inline")
         if capability // 10 < 9:
             pm.add("triton-rewrite-tensor-descriptor-to-pointer")
         pm.add("canonicalize,triton-combine,triton-reorder-broadcast,cse,symbol-dce,triton-loop-unroll")
+
+    @staticmethod
+    def make_ttir(mod, metadata, opt, capability):
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
+        if "ttir" in opt.pipeline:
+            pm.add(opt.pipeline["ttir"])
+        else:
+            CUDABackend._build_ttir_pipeline(pm, capability)
+
         ir.enable_reproducer(pm, mod, 'make_ttir')
         with source_diagnostics(mod.context):
             pm.run(mod.operation)
         return mod
 
     @staticmethod
-    def make_ttgir(mod, metadata, opt, capability):
-        # Set maxnreg on all kernels, if it was provided.
-        if opt.maxnreg is not None:
-            from triton.language._ir import i32_attr
-            mod.operation.attributes["ttg.maxnreg"] = i32_attr(opt.maxnreg, context=mod.context)
-
-        pm = PassManager(context=mod.context)
-        dump_enabled = enable_debug(pm, mod.context)
+    def _build_ttgir_pipeline(pm, opt, capability, dump_enabled):
         emuTF32 = (capability // 10 >= 8)
         pipeline_opts = f"{{num-stages={opt.num_stages} dump-intermediate-steps={dump_enabled}}}"
         pm.add(f"convert-triton-to-tritongpu{{target=cuda:{capability} num-warps={opt.num_warps} "
@@ -363,17 +394,28 @@ class CUDABackend(BaseBackend):
             pm.add("tritongpu-remove-layout-conversions{disable-remat-splitting=true}")
             pm.add("canonicalize,cse")
 
+    @staticmethod
+    def make_ttgir(mod, metadata, opt, capability):
+        # Set maxnreg on all kernels, if it was provided.
+        if opt.maxnreg is not None:
+            from triton.language._ir import i32_attr
+            mod.operation.attributes["ttg.maxnreg"] = i32_attr(opt.maxnreg, context=mod.context)
+
+        pm = PassManager(context=mod.context)
+        dump_enabled = enable_debug(pm, mod.context)
+        if "ttgir" in opt.pipeline:
+            pm.add(opt.pipeline["ttgir"])
+        else:
+            CUDABackend._build_ttgir_pipeline(pm, opt, capability, dump_enabled)
+
         ir.enable_reproducer(pm, mod, 'make_ttgir')
         with source_diagnostics(mod.context):
             pm.run(mod.operation)
         metadata["tensordesc_meta"] = ir.get_tensordesc_metadata(mod)
         return mod
 
-    def gluon_to_ttgir(self, src, metadata, options, capability):
-        mod = src
-        pm = PassManager(context=mod.context)
-        enable_debug(pm, mod.context)
-
+    @staticmethod
+    def _build_gluon_pipeline(pm, options):
         pm.add("gluon-inline,gluon-infer-coalesced-encodings,gluon-resolve-auto-encodings")
         pm.add("triton-nvidia-tma-lowering")
         pm.add("gluon-canonicalize,sccp,triton-loop-aware-cse,gluon-canonicalize")
@@ -385,19 +427,23 @@ class CUDABackend(BaseBackend):
             pm.add("tritongpu-remove-layout-conversions{disable-remat-splitting=true}")
             pm.add("canonicalize,cse")
 
+    def gluon_to_ttgir(self, src, metadata, options, capability):
+        mod = src
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
+        if "gluon" in options.pipeline:
+            pm.add(options.pipeline["gluon"])
+        else:
+            CUDABackend._build_gluon_pipeline(pm, options)
+
         ir.enable_reproducer(pm, mod, 'gluon_to_ttgir')
         with source_diagnostics(mod.context):
             pm.run(mod.operation)
         metadata["tensordesc_meta"] = ir.get_tensordesc_metadata(mod)
         return mod
 
-    def make_llir(self, src, metadata, options, capability):
+    def _build_llir_pipeline(self, pm, options, capability, context):
         ptx_version = get_ptx_version_from_options(options, self.target.arch)
-
-        mod = src
-        # TritonGPU -> LLVM-IR (MLIR)
-        pm = PassManager(context=mod.context)
-        enable_debug(pm, mod.context)
 
         if is_enabled(options, "gsan"):
             # GSan introduces layout conversions, so it must run before shared-memory allocation.
@@ -413,7 +459,7 @@ class CUDABackend(BaseBackend):
         pm.add(f"allocate-shared-memory-nv{target_opts}")
         pm.add("triton-tensor-memory-allocation")
         # Instrumentation point here so an extension can override IRs above (e.g., ttir and ttgir).
-        instrument(pm, point="ttgpuir-to-llvmir", context=mod.context)
+        instrument(pm, point="ttgpuir-to-llvmir", context=context)
         pm.add(f"triton-nvidia-gpu-proxy-fence-insertion{{compute-capability={capability}}}")
         pm.add("triton-nvidia-gpu-tmem-barrier-insertion")
         pm.add(f"triton-nvidia-gpu-membar{target_opts}")
@@ -428,12 +474,22 @@ class CUDABackend(BaseBackend):
             pm.add(f"set-minimum-shared-memory{{minimum-size={options.min_shared_mem}}}")
         pm.add("llvm.func(canonicalize-llvm-ir),cse")
         # Lower Proton segment values before warp specialization captures partition operands.
-        instrument(pm, point="llvmir-to-llvm", context=mod.context)
+        instrument(pm, point="llvmir-to-llvm", context=context)
         pm.add("convert-warp-specialize-to-llvm,convert-nv-gpu-to-llvm")
         pm.add("canonicalize,cse,symbol-dce,convert-nvvm-to-llvm")
 
         if not knobs.compilation.disable_line_info and not knobs.compilation.dump_ir_extract_di_local_variables:
             pm.add("enable-line-info")
+
+    def make_llir(self, src, metadata, options, capability):
+        mod = src
+        # TritonGPU -> LLVM-IR (MLIR)
+        pm = PassManager(context=mod.context)
+        enable_debug(pm, mod.context)
+        if "llir" in options.pipeline:
+            pm.add(options.pipeline["llir"])
+        else:
+            self._build_llir_pipeline(pm, options, capability, mod.context)
 
         ir.enable_reproducer(pm, mod, 'make_llir')
         with source_diagnostics(mod.context):
