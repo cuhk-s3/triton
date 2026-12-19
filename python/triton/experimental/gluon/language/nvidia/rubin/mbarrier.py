@@ -1,3 +1,5 @@
+from triton._C.mlir.dialects import ttng_ops as ttng
+
 from ..._core import _unwrap_if_constexpr, builtin
 from ..hopper.mbarrier import (
     MBarrierLayout,
@@ -49,10 +51,10 @@ def arrive(mbarrier, *, count=1, pred=True, from_cta=None, multicast_cta=0, _sem
     if not isinstance(multicast_cta, int) or isinstance(multicast_cta, bool):
         raise TypeError(f"multicast_cta must be an int, got {type(multicast_cta).__name__}")
     if multicast_cta:
-        num_ctas = _semantic.builder.options.num_ctas
+        num_ctas = _semantic.options.num_ctas
         if multicast_cta < 0:
             raise ValueError(f"multicast_cta must be positive, got {multicast_cta}")
         if multicast_cta > num_ctas - 1:
             raise ValueError(f"multicast_cta must be <= num_ctas - 1 ({num_ctas - 1}), got {multicast_cta}")
     pred = _semantic.to_tensor(pred)
-    _semantic.builder.create_mbarrier_arrive(mbarrier.handle, count, pred.handle, from_cta, multicast_cta)
+    ttng.arrive_barrier(mbarrier.handle, count, pred=pred.handle, from_cta=from_cta, multicast_cta=multicast_cta)

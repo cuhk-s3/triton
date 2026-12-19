@@ -1,4 +1,5 @@
 import expecttest
+from triton._C.libtriton import gluon_ir
 import math
 import pytest
 import re
@@ -109,7 +110,7 @@ def test_inline_asm_frontend_operands(generated):
     asm = _inline_asm_frontend_generator if generated else expected
     constraints = ("=&r", "=r", "r", "r") if generated else ",".join(["=&r"] * 4 + ["=r"] + ["r"] * 5)
     mod = run_parser(_inline_asm_frontend_kernel, *make_args(asm, constraints), target=BLACKWELL_TARGET)
-    text = mod.str_nodebug()
+    text = mod.operation.get_asm()
     assert 'ttg.inline_asm "add.u32 $0, $5, $9;' in text
     assert "mov.u32 $4, $9;" in text
     assert 'constraints = "=&r,=&r,=&r,=&r,=r,r,r,r,r,r"' in text
@@ -163,7 +164,7 @@ def test_convert_layout(target):
         target=target,
     )
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
@@ -217,7 +218,7 @@ def test_simple_ops(target):
         target=target,
     )
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @simple_ops_kernel(%arg0: i32) attributes {noinline = false} {
     %c1_i32 = arith.constant 1 : i32
@@ -314,7 +315,7 @@ def test_shared_memory(target):
         target=target,
     )
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32}>
@@ -354,7 +355,7 @@ def nvmma_layout_rank_kernel():
 
 def test_nvmma_layout_rank_mangling():
     module = run_parser(nvmma_layout_rank_kernel, target=HOPPER_TARGET)
-    module_text = module.str_nodebug()
+    module_text = module.operation.get_asm()
 
     assert module_text.count("tt.func private @test_frontend.allocate_with_nvmma_layout") == 2
     assert "!ttg.memdesc<16x16xf16" in module_text
@@ -379,7 +380,7 @@ def test_tmem_linear_layout_mangling():
     # specializations of the nested function. The mangled names contain
     # non-identifier characters, so the symbols are printed quoted.
     module = run_parser(tmem_linear_layout_kernel, target=BLACKWELL_TARGET)
-    module_text = module.str_nodebug()
+    module_text = module.operation.get_asm()
 
     specializations = re.findall(r'tt\.func private @"?test_frontend\.anchor_tmem_linear_layout', module_text)
     assert len(specializations) == 2
@@ -459,7 +460,7 @@ def test_tensor_memory():
         target=BLACKWELL_TARGET,
     )
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 64], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
@@ -511,7 +512,7 @@ def test_shared_memory_subview(target):
         target=target,
     )
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [1, 4], order = [0, 1]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
@@ -547,7 +548,7 @@ def test_shared_memory_index(target):
         target=target,
     )
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
@@ -583,7 +584,7 @@ def shared_memory_permute_kernel():
 def test_shared_memory_permute(target):
     mod = run_parser(shared_memory_permute_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1]}>
 #smem = #ttg.shared_memory
@@ -621,7 +622,7 @@ def shared_memory_cast_kernel():
 def test_shared_memory_cast(target):
     mod = run_parser(shared_memory_cast_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 8}>
 #shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = true, elementBitWidth = 8}>
 #shared2 = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16, rank = 4}>
@@ -1178,7 +1179,7 @@ def mbarrier_kernel():
 def test_mbarrier(target):
     mod = run_parser(mbarrier_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
@@ -1208,7 +1209,7 @@ def mbarrier_from_cta_kernel():
 
 def test_mbarrier_from_cta():
     mod = run_parser(mbarrier_from_cta_kernel, *make_args(num_ctas=8), target=HOPPER_TARGET)
-    ir = anonymize_ir(mod.str_nodebug())
+    ir = anonymize_ir(mod.operation.get_asm())
     assert re.search(r"ttng\.barrier_expect %\d+, 4 \{fromCTA = 5 : i32\}, %true", ir)
     assert re.search(r"ttng\.arrive_barrier %\d+, 1, %true_\d+ \{fromCTA = 5 : i32\}", ir)
 
@@ -1221,7 +1222,7 @@ def test_rubin_mbarrier_arrive_from_cta():
         rubin.mbarrier.arrive(bar, from_cta=0)
 
     mod = run_parser(kernel, *make_args(num_ctas=2), target=RUBIN_TARGET)
-    assert "fromCTA = 0 : i32" in anonymize_ir(mod.str_nodebug())
+    assert "fromCTA = 0 : i32" in anonymize_ir(mod.operation.get_asm())
 
 
 @gluon.jit
@@ -1237,7 +1238,7 @@ def async_shared_store_kernel():
 @pytest.mark.parametrize("target", [HOPPER_TARGET, BLACKWELL_TARGET])
 def test_async_shared_store(target):
     mod = run_parser(async_shared_store_kernel, *make_args(num_ctas=2), target=target)
-    assert "ttng.async_shared_store" in anonymize_ir(mod.str_nodebug())
+    assert "ttng.async_shared_store" in anonymize_ir(mod.operation.get_asm())
 
 
 def test_rubin_namespace_extends_blackwell():
@@ -1283,7 +1284,7 @@ def test_packed_arith_reduce_frontend(num_ctas):
     module = run_parser(_packed_arith_reduce_frontend_kernel,
                         *make_args(MockTensor(ttgl.float32), ttgl.float32, layout, num_ctas=num_ctas),
                         target=BLACKWELL_TARGET)
-    text = module.str_nodebug()
+    text = module.operation.get_asm()
     assert '"tt.reduce"' in text
     assert "ttng.packed_arith add" in text
     assert "elementwise_inline_asm" not in text
@@ -1311,7 +1312,7 @@ def _packed_arith_reduce_warp_specialized(out):
 def test_packed_arith_reduce_warp_specialized_frontend():
     module = run_parser(_packed_arith_reduce_warp_specialized, *make_args(MockTensor(ttgl.float32), num_warps=8),
                         target=BLACKWELL_TARGET)
-    text = module.str_nodebug()
+    text = module.operation.get_asm()
     assert "num_warps(4)" in text
     assert "ttng.packed_arith add" in text
 
@@ -1367,7 +1368,7 @@ def _packed_arith_frontend_kernel(operation: ttgl.constexpr, lhs_dtype: ttgl.con
 def test_rubin_packed_arith_mixed_frontend(operation, lhs_dtype, rhs_dtype, result_dtype, expected_dtype):
     module = run_parser(_packed_arith_frontend_kernel, *make_args(operation, lhs_dtype, rhs_dtype, result_dtype, False),
                         target=RUBIN_TARGET)
-    text = module.str_nodebug()
+    text = module.operation.get_asm()
     assert f"ttng.packed_arith {operation}" in text
     assert re.search(rf"ttng\.packed_arith {operation} .* -> tensor<256x{expected_dtype},", text)
 
@@ -1385,7 +1386,7 @@ def test_rubin_packed_arith_x4_frontend(operation, lhs_dtype, rhs_dtype, expecte
     result_dtype = ttgl.float8e4nv if operation == "mul" and lhs_dtype != rhs_dtype else None
     module = run_parser(_packed_arith_frontend_kernel, *make_args(operation, lhs_dtype, rhs_dtype, result_dtype, True),
                         target=RUBIN_TARGET)
-    assert re.search(rf"ttng\.packed_arith {operation} .* -> tensor<256x{expected_dtype},", module.str_nodebug())
+    assert re.search(rf"ttng\.packed_arith {operation} .* -> tensor<256x{expected_dtype},", module.operation.get_asm())
 
 
 @gluon.jit
@@ -1406,7 +1407,7 @@ def _rubin_packed_fp4_frontend_kernel(only_fp4: ttgl.constexpr):
 def test_rubin_packed_arith_fp4_frontend(only_fp4):
     module = run_parser(_rubin_packed_fp4_frontend_kernel, *make_args(only_fp4), target=RUBIN_TARGET)
     operation = "mul" if only_fp4 else "add"
-    text = module.str_nodebug()
+    text = module.operation.get_asm()
     assert f"ttng.packed_arith {operation}" in text
     assert "ttg.fp4_to_fp" not in text
 
@@ -1427,7 +1428,7 @@ def _packed_arith_scalar_frontend_kernel(typed_scalar: ttgl.constexpr):
 @pytest.mark.parametrize("typed_scalar", [False, True])
 def test_packed_arith_scalar_broadcast_frontend(typed_scalar):
     module = run_parser(_packed_arith_scalar_frontend_kernel, *make_args(typed_scalar), target=BLACKWELL_TARGET)
-    assert "ttng.packed_arith fma" in module.str_nodebug()
+    assert "ttng.packed_arith fma" in module.operation.get_asm()
 
 
 @pytest.mark.parametrize("dtype, value, ir_dtype", [(ttgl.float16, 1.0, "f16"), (ttgl.bfloat16, 1.0, "bf16"),
@@ -1448,7 +1449,7 @@ def test_math_scalar_promotion(dtype, value, ir_dtype):
         ttgl.static_assert(result.dtype == ttgl.float32)
 
     module = run_parser(kernel, args=(dtype, value), target=BLACKWELL_TARGET)
-    comparisons = [line for line in module.str_nodebug().splitlines() if "arith.cmpf" in line]
+    comparisons = [line for line in module.operation.get_asm().splitlines() if "arith.cmpf" in line]
     assert len(comparisons) == 1
     assert f"tensor<128x{ir_dtype}," in comparisons[0]
 
@@ -1581,7 +1582,7 @@ def test_tcgen05_mma():
 
     mod = run_parser(tcgen05_mma_kernel, *make_args(nvmma_layout, acc_layout), target=BLACKWELL_TARGET)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #smem = #ttg.shared_memory
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 2>
@@ -1612,7 +1613,7 @@ def tcgen05_mma_scaled_kernel(nvmma_layout: ttgl.constexpr, acc_layout: ttgl.con
 @builtin
 def assert_tmem_scales_layout_roundtrip(memdesc, expected_layout, _semantic=None):
     expected_layout = _unwrap_if_constexpr(expected_layout)
-    actual_layout = _semantic.builder.get_gluon_layout_from_memdesc(memdesc.handle)
+    actual_layout = gluon_ir.get_gluon_layout_from_memdesc(_semantic.is_rubin, memdesc.handle)
     assert actual_layout == expected_layout, f"expected {expected_layout}, got {actual_layout}"
 
 
@@ -1646,7 +1647,7 @@ def test_tcgen05_mma_scaled():
     mod = run_parser(tcgen05_mma_scaled_kernel, *make_args(nvmma_layout, acc_layout, scale_layout),
                      target=BLACKWELL_TARGET)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #smem = #ttg.shared_memory
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 2>
@@ -1682,7 +1683,7 @@ def test_tcgen05_mma_mbar():
 
     mod = run_parser(tcgen05_mma_mbar_kernel, *make_args(nvmma_layout, acc_layout), target=BLACKWELL_TARGET)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
@@ -1722,7 +1723,7 @@ def tcgen05_commit_multicast_two_ctas_kernel():
 def test_tcgen05_commit_multicast_two_ctas():
     mod = run_parser(tcgen05_commit_multicast_two_ctas_kernel, *make_args(num_ctas=2), target=BLACKWELL_TARGET)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[0]]}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
@@ -1764,7 +1765,7 @@ def test_warpgroup_mma():
         target=HOPPER_TARGET,
     )
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 32, 16]}>
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #smem = #ttg.shared_memory
@@ -1795,7 +1796,7 @@ def warpgroup_mma_wait_kernel():
 def test_warpgroup_mma_wait():
     mod = run_parser(warpgroup_mma_wait_kernel, target=HOPPER_TARGET)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 32, 16]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @warpgroup_mma_wait_kernel() attributes {noinline = false} {
@@ -1839,7 +1840,7 @@ def test_async_tma(target):
         target=target,
     )
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
@@ -1898,7 +1899,7 @@ def test_async_tma_blackwell():
         target=BLACKWELL_TARGET,
     )
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [32, 1], warpsPerCTA = [1, 4], order = [1, 0]}>
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
@@ -1966,7 +1967,7 @@ def tmem_index_kernel():
 
 def test_tmem_index_constexpr():
     expecttest.assert_expected_inline(
-        anonymize_ir(run_parser(tmem_index_kernel).str_nodebug()), """\
+        anonymize_ir(run_parser(tmem_index_kernel).operation.get_asm()), """\
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @tmem_index_kernel() attributes {noinline = false} {
@@ -1987,7 +1988,7 @@ def tmem_fp4_padded_layout_kernel():
 
 def test_tmem_fp4_padded_layout_constexpr():
     expecttest.assert_expected_inline(
-        anonymize_ir(run_parser(tmem_fp4_padded_layout_kernel, target=BLACKWELL_TARGET).str_nodebug()), """\
+        anonymize_ir(run_parser(tmem_fp4_padded_layout_kernel, target=BLACKWELL_TARGET).operation.get_asm()), """\
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1, fp4Padded = true>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @tmem_fp4_padded_layout_kernel() attributes {noinline = false} {
@@ -2013,7 +2014,7 @@ def test_tmem_subslice_reg_layout_constexpr():
                 tmem_subslice_reg_layout_kernel,
                 *make_args(num_warps=4, num_ctas=4),
                 target=BLACKWELL_TARGET,
-            ).str_nodebug()), """\
+            ).operation.get_asm()), """\
 #linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [64, 0]], block = [[128, 0], [256, 0]]}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 256, colStride = 1, CGALayout = [[1, 0], [2, 0]]>
 module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
@@ -2037,7 +2038,7 @@ def tmem_subslice_noncontiguous_kernel():
 
 
 def test_tmem_subslice_noncontiguous():
-    ir = run_parser(tmem_subslice_noncontiguous_kernel, target=BLACKWELL_TARGET).str_nodebug()
+    ir = run_parser(tmem_subslice_noncontiguous_kernel, target=BLACKWELL_TARGET).operation.get_asm()
     assert "ttng.tmem_subslice" in ir
     assert "!ttg.memdesc<128x256xf32" in ir
 
@@ -2051,7 +2052,7 @@ def tmem_pipeline_stage_subslice_kernel():
 
 
 def test_tmem_pipeline_stage_subslice_constexpr():
-    ir = run_parser(tmem_pipeline_stage_subslice_kernel, target=BLACKWELL_TARGET).str_nodebug()
+    ir = run_parser(tmem_pipeline_stage_subslice_kernel, target=BLACKWELL_TARGET).operation.get_asm()
     assert "dim = 0 : i32" in ir
     assert "dim = 2 : i32" in ir
     assert "mutable, 5x128x64>" in ir
@@ -2085,7 +2086,7 @@ def test_layout_mangling():
         smem_and_layout_user(smem, a)
 
     expecttest.assert_expected_inline(
-        anonymize_ir(run_parser(kernel).str_nodebug()), """\
+        anonymize_ir(run_parser(kernel).operation.get_asm()), """\
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
@@ -2113,7 +2114,7 @@ def broadcast_kernel():
 def test_broadcast(target):
     mod = run_parser(broadcast_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @broadcast_kernel() attributes {noinline = false} {
@@ -2165,7 +2166,7 @@ def math_kernel():
 def test_math(target):
     mod = run_parser(math_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @math_kernel() attributes {noinline = false} {
@@ -2222,7 +2223,7 @@ def libdevice_kernel():
 def test_libdevice(target):
     mod = run_parser(libdevice_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @libdevice_kernel() attributes {noinline = false} {
@@ -2264,7 +2265,7 @@ def libdevice_implicit_broadcast_kernel():
 def test_libdevice_implicit_broadcast(target):
     mod = run_parser(libdevice_implicit_broadcast_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @libdevice_implicit_broadcast_kernel() attributes {noinline = false} {
@@ -2324,7 +2325,7 @@ def reduce_kernel(out):
 def test_reduce(target):
     mod = run_parser(reduce_kernel, *make_args(MockTensor(ttgl.float32)), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 #linear = #ttg.linear<{register = [[64], [128]], lane = [[1], [2], [4], [8], [0]], warp = [[16], [32]], block = []}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
@@ -2456,7 +2457,7 @@ def linear_layout_kernel():
 def test_linear_layout(target):
     mod = run_parser(linear_layout_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #linear = #ttg.linear<{register = [[1]], lane = [[2], [4], [8], [16], [32]], warp = [[64], [128]], block = []}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @linear_layout_kernel() attributes {noinline = false} {
@@ -2714,7 +2715,7 @@ def cluster_barrier_multi_cta_kernel():
 def test_cluster_barrier_multi_cta():
     mod = run_parser(cluster_barrier_multi_cta_kernel, *make_args(num_ctas=2), target=BLACKWELL_TARGET)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @cluster_barrier_multi_cta_kernel() attributes {noinline = false} {
     ttng.cluster_barrier
@@ -2732,7 +2733,7 @@ def cluster_barrier_relaxed_kernel():
 def test_cluster_barrier_relaxed():
     mod = run_parser(cluster_barrier_relaxed_kernel, *make_args(num_ctas=2), target=HOPPER_TARGET)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @cluster_barrier_relaxed_kernel() attributes {noinline = false} {
     ttng.cluster_barrier {relaxed = true}
@@ -2763,7 +2764,7 @@ def load_kernel(inp, xnumel):
 def test_load(target):
     mod = run_parser(load_kernel, *make_args(MockTensor(ttgl.float32), xnumel=100), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @load_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: i32) attributes {noinline = false} {
@@ -3002,7 +3003,7 @@ def test_async_copy(target):
         target=target,
     )
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
@@ -3043,7 +3044,7 @@ def test_split_join_subtile(target):
 
     mod = run_parser(kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 2, 64], threadsPerWarp = [32, 1, 1], warpsPerCTA = [4, 1, 1], order = [0, 2, 1]}>
 #blocked2 = #ttg.blocked<{sizePerThread = [1, 64, 2], threadsPerWarp = [32, 1, 1], warpsPerCTA = [4, 1, 1], order = [0, 1, 2]}>
@@ -3234,7 +3235,7 @@ def test_amd_mfma_layout(target):
 
     module = run_parser(amd_mfma_layout_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 1], instrShape = [32, 32, 8], isTransposed = true}>
 #mma1 = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 1], instrShape = [32, 32, 8], isTransposed = true, tilesPerWarp = [2, 2]}>
 #mma2 = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 1], instrShape = [16, 16, 16], isTransposed = true, elementBitWidth = 64}>
@@ -3276,7 +3277,7 @@ def test_infer_layout_for_amd_mfma(target):
     module = run_parser(infer_layout_for_amd_mfma_kernel, target=target)
 
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 1], instrShape = [32, 32, 8], isTransposed = true}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @infer_layout_for_amd_mfma_kernel() attributes {noinline = false} {
@@ -3316,7 +3317,7 @@ def amd_wmma_layout_kernel():
 def test_amd_wmma_layout(target):
     module = run_parser(amd_wmma_layout_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #mma = #ttg.amd_wmma<{version = 2, isTranspose = true, ctaLayout = {warp = [[0, 1], [0, 2]]}}>
 #mma1 = #ttg.amd_wmma<{version = 2, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}}>
 #mma2 = #ttg.amd_wmma<{version = 2, isTranspose = false, ctaLayout = {warp = [[0, 1], [0, 2]]}}>
@@ -3349,7 +3350,7 @@ def infer_layout_for_amd_wmma_kernel():
 def test_infer_layout_for_amd_wmma(target):
     module = run_parser(infer_layout_for_amd_wmma_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #mma = #ttg.amd_wmma<{version = 2, isTranspose = true, ctaLayout = {warp = [[1, 0], [2, 0]]}}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @infer_layout_for_amd_wmma_kernel() attributes {noinline = false} {
@@ -3484,7 +3485,7 @@ def test_amd_async_copy_global_to_shared(target):
     ptr = MockTensor(ttgl.float16)
     mod = run_parser(amd_async_copy_global_to_shared, *make_args(ptr), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory
@@ -3559,7 +3560,7 @@ def test_amd_async_copy_shared_to_global(target):
     run_filecheck_test(amd_async_copy_shared_to_global, *make_args(ptr), target=target)
     mod = run_parser(amd_async_copy_shared_to_global, *make_args(ptr), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory
@@ -3603,7 +3604,7 @@ def amd_commit_group():
 def test_amd_commit_group(target):
     mod = run_parser(amd_wait_group, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @amd_wait_group() attributes {noinline = false} {
     %0 = ttg.async_wait {num = 0 : i32}
@@ -3622,7 +3623,7 @@ def amd_wait_group():
 def test_amd_async_wait(target):
     mod = run_parser(amd_wait_group, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @amd_wait_group() attributes {noinline = false} {
     %0 = ttg.async_wait {num = 0 : i32}
@@ -3645,7 +3646,7 @@ def test_amd_load_shared_relaxed(target):
 
     mod = run_parser(kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [32, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory
@@ -3673,7 +3674,7 @@ def test_amd_load_shared_relaxed_in_loop(target):
 
     mod = run_parser(kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [32, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory
@@ -3725,7 +3726,7 @@ def test_amd_global_load_to_shared(target):
     ptr = MockTensor(ttgl.float16)
     mod = run_parser(amd_global_load_to_shared, *make_args(ptr), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [32, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory
@@ -3809,7 +3810,7 @@ def test_buffer_load_to_shared(target):
     ptr = MockTensor(ttgl.float16)
     mod = run_parser(buffer_load_to_shared_kernel, *make_args(ptr), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [32, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory
@@ -3882,7 +3883,7 @@ def test_buffer_load_store():
     module = run_parser(buffer_load_store_kernel, *make_args(x, y), target=HIP_TARGET_CDNA3)
 
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @buffer_load_store_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
@@ -3940,7 +3941,7 @@ def test_buffer_load_store_with_broadcast():
     module = run_parser(buffer_load_store_with_broadcast_kernel, *make_args(x, y), target=HIP_TARGET_CDNA3)
 
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @buffer_load_store_with_broadcast_kernel(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
@@ -3994,7 +3995,7 @@ def test_amd_rdna3_wmma(target):
 
     module = run_parser(kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #mma = #ttg.amd_wmma<{version = 1, isTranspose = true, ctaLayout = {warp = [[1, 0], [2, 0]]}}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @kernel() attributes {noinline = false} {
@@ -4030,7 +4031,7 @@ def test_amd_rdna4_wmma(target):
 
     module = run_parser(kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #mma = #ttg.amd_wmma<{version = 2, isTranspose = true, ctaLayout = {warp = [[1, 0], [2, 0]]}}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @kernel() attributes {noinline = false} {
@@ -4068,7 +4069,7 @@ def test_amd_mfma(target):
 
     module = run_parser(kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 1], instrShape = [32, 32, 8], isTransposed = true}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @kernel() attributes {noinline = false} {
@@ -4102,7 +4103,7 @@ def test_amd_mfma_cd_regclass(target):
         acc = ttgl.full([64, 64], 0.0, ttgl.float32, layout=mfma_layout)
         ttgl.amd.cdna3.mfma(a, b, acc, cd_regclass="a")
 
-    module_text = run_parser(kernel, target=target).str_nodebug()
+    module_text = run_parser(kernel, target=target).operation.get_asm()
     assert re.search(r'tt\.dot .*\{amdg\.cd_regclass = "a"\}', module_text)
 
 
@@ -4118,7 +4119,7 @@ def slice_kernel():
 def test_amd_slice():
     module = run_parser(slice_kernel, target=HIP_TARGET_CDNA3)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @slice_kernel() attributes {noinline = false} {
@@ -4152,7 +4153,7 @@ def test_amd_mfma_scaled(target):
 
     module = run_parser(kernel, *make_args(num_warps=1), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #linear = #ttg.linear<{register = [], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 1], [0, 2]], warp = [], block = []}>
 #mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [1, 1], instrShape = [16, 16, 128], isTransposed = true}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
@@ -4190,7 +4191,7 @@ def test_amd_mfma_scaled_cd_regclass(target):
         acc = ttgl.full([16, 16], 0, ttgl.float32, mfma_layout)
         ttgl.amd.cdna4.mfma_scaled(a, None, 'e2m1', b, None, 'e2m1', acc, cd_regclass="v")
 
-    module_text = run_parser(kernel, *make_args(num_warps=1), target=target).str_nodebug()
+    module_text = run_parser(kernel, *make_args(num_warps=1), target=target).operation.get_asm()
     assert re.search(r'tt\.dot_scaled .*amdg\.cd_regclass = "v"', module_text)
 
 
@@ -4207,7 +4208,7 @@ def test_amd_mfma_scaled_none(target):
 
     module = run_parser(kernel, *make_args(num_warps=1), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #linear = #ttg.linear<{register = [], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 1], [0, 2]], warp = [], block = []}>
 #mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [1, 1], instrShape = [16, 16, 128], isTransposed = true}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
@@ -4243,7 +4244,7 @@ def test_amd_mfma_scaled_scalar(target):
 
     module = run_parser(kernel, *make_args(num_warps=1), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #linear = #ttg.linear<{register = [], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 1], [0, 2]], warp = [], block = []}>
 #mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [1, 1], instrShape = [16, 16, 128], isTransposed = true}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
@@ -4280,7 +4281,7 @@ def test_amd_scaled_upcast_fp4_cdna(target):
 
     module = run_parser(kernel, *make_args(num_warps=1), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
@@ -4314,7 +4315,7 @@ def test_amd_scaled_downcast_fp4_float_dtypes(target, dtype, ir_dtype):
         scaled_downcast(input, scale, "e2m1", axis=1)
 
     module = run_parser(kernel, *make_args(num_warps=1), target=target)
-    module_text = module.str_nodebug()
+    module_text = module.operation.get_asm()
     assert "amdg.scaled_downcast_fp4" in module_text
     assert f"tensor<16x64x{ir_dtype}" in module_text
 
@@ -4333,7 +4334,7 @@ def test_amd_scaled_downcast_fp8_cdna(target, fp8_format, ir_dtype):
         scaled_downcast(input, scale, FORMAT, axis=1)
 
     module = run_parser(kernel, *make_args(fp8_format, num_warps=1), target=target)
-    module_text = module.str_nodebug()
+    module_text = module.operation.get_asm()
     assert "amdg.scaled_downcast_fp8" in module_text
     assert f"-> tensor<16x64x{ir_dtype}" in module_text
 
@@ -4363,7 +4364,7 @@ def test_amd_scaled_upcast_fp4_compact_scale_cdna(target, threads_per_warp, expe
         scaled_upcast(src, scale, ttgl.bfloat16, axis=1)
 
     module = run_parser(kernel, *make_args(threads_per_warp, expect_layout, num_warps=1), target=target)
-    ir = anonymize_ir(module.str_nodebug())
+    ir = anonymize_ir(module.operation.get_asm())
     assert "ttg.convert_layout" not in ir
     assert "tensor<16x2xi8" in ir
     assert "amdg.scaled_upcast_fp4" in ir
@@ -4383,7 +4384,7 @@ def test_amd_scaled_upcast_fp8_cdna(target):
 
     module = run_parser(kernel, *make_args(num_warps=1), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @kernel() attributes {noinline = false} {
@@ -4500,7 +4501,7 @@ def test_amd_wmma_scaled(target):
 
     module = run_parser(kernel, *make_args(num_warps=4), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #linear = #ttg.linear<{register = [[0, 1], [0, 2]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 0]], warp = [[0, 0], [16, 0]], block = []}>
 #linear1 = #ttg.linear<{register = [[0, 1], [0, 2]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 0]], warp = [[16, 0], [0, 0]], block = []}>
 #mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 64]}>
@@ -4543,7 +4544,7 @@ def test_amd_wmma_scaled_none(target):
 
     module = run_parser(kernel, *make_args(num_warps=1), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #linear = #ttg.linear<{register = [[0, 1], [0, 2]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 0]], warp = [], block = []}>
 #mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {}, instrShape = [16, 16, 64]}>
 #mma1 = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {}, instrShape = [16, 16, 128]}>
@@ -4593,7 +4594,7 @@ def test_amd_wmma_scaled_scalar(target):
 
     module = run_parser(kernel, *make_args(num_warps=1), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #linear = #ttg.linear<{register = [[0, 1], [0, 2]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 0]], warp = [], block = []}>
 #mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {}, instrShape = [16, 16, 64]}>
 #mma1 = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {}, instrShape = [16, 16, 128]}>
@@ -4649,7 +4650,7 @@ def test_amd_wmma_scale_layout_for_multicta(target):
 
     module = run_parser(kernel, *make_args(num_warps=4, num_ctas=4), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #linear = #ttg.linear<{register = [[0, 1], [0, 2]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 0]], warp = [[0, 0], [16, 0]], block = [[0, 0], [32, 0]]}>
 #linear1 = #ttg.linear<{register = [[0, 1], [0, 2]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 0]], warp = [[16, 0], [0, 0]], block = [[32, 0], [0, 0]]}>
 module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
@@ -4677,7 +4678,7 @@ def test_padded_shared_layout(target):
     # This test is used to test the construction of PaddedSharedEncodingAttr in the gluon.
     module = run_parser(padded_shared_layout_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #shared = #ttg.padded_shared<[2:+1, 4:+2, 8:+4] {order = [1, 0], shape = [64, 64]}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
@@ -4738,7 +4739,7 @@ def test_infer_layout_for_padded_shared(target):
     # This conversion is in layoutToGluon and ttgl.permute will finally use it.
     module = run_parser(infer_layout_for_padded_shared_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #shared = #ttg.padded_shared<[2:+1, 4:+2, 8:+4] {order = [2, 0, 1], shape = [32, 4, 32]}>
 #shared1 = #ttg.padded_shared<[2:+1, 4:+2, 8:+4] {order = [2, 1, 0], shape = [4, 32, 32]}>
 #smem = #ttg.shared_memory
@@ -4811,7 +4812,7 @@ def test_buffer_atomic_rmw(target):
     int64_ptr = MockTensor(ttgl.int64)
     module = run_parser(kernel, *make_args(int_ptr, uint_ptr, int64_ptr, fp16_ptr, fp32_ptr), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @kernel(%arg0: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<i64> {tt.divisibility = 16 : i32}, %arg3: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %arg4: !tt.ptr<f32> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
     %0 = tt.make_range {end = 1 : i32, start = 0 : i32} : tensor<1xi32, #gluon.auto_encoding>
@@ -4892,7 +4893,7 @@ def test_buffer_atomic_rmw_bf16(target):
     bf16_ptr = MockTensor(ttgl.bfloat16)
     module = run_parser(kernel, *make_args(bf16_ptr), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @kernel(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
     %0 = tt.make_range {end = 1 : i32, start = 0 : i32} : tensor<1xi32, #gluon.auto_encoding>
@@ -4941,7 +4942,7 @@ def test_amd_sched_barrier(target, allow):
         return
 
     module = run_parser(kernel, *make_args(allow), target=target)
-    ir_str = anonymize_ir(module.str_nodebug())
+    ir_str = anonymize_ir(module.operation.get_asm())
     ir_str = re.sub(r'("ttg\.threads-per-warp"\s*=\s*)\d{2}', r'\1...', ir_str)
     expecttest.assert_expected_inline(
         ir_str, """\
@@ -4971,7 +4972,7 @@ def test_amd_sched_barrier_placement(target):
     y = MockTensor(ttgl.float32)
     out = MockTensor(ttgl.float32)
     module = run_parser(kernel, *make_args(x, y, out), target=target)
-    ir_str = anonymize_ir(module.str_nodebug())
+    ir_str = anonymize_ir(module.operation.get_asm())
     ir_str = re.sub(r'("ttg\.threads-per-warp"\s*=\s*)\d{2}', r'\1...', ir_str)
     expecttest.assert_expected_inline(
         ir_str, """\
@@ -5006,7 +5007,7 @@ def test_amd_warp_pipeline(target):
                 x = y + one
 
     module = run_parser(kernel, *make_args(num_warps=8), target=target)
-    ir_str = anonymize_ir(module.str_nodebug())
+    ir_str = anonymize_ir(module.operation.get_asm())
     ir_str = re.sub(r'("ttg\.threads-per-warp"\s*=\s*)\d{2}', r'\1...', ir_str)
     expecttest.assert_expected_inline(
         ir_str, """\
@@ -5158,7 +5159,7 @@ def test_amd_tdm_load(target):
     ptr = MockTensor(ttgl.float16)
     module = run_parser(amd_tdm_load_kernel, *make_args(ptr), target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.padded_shared<[32:+4] {order = [1, 0], shape = [16, 64]}>
 #smem = #ttg.shared_memory
@@ -5200,7 +5201,7 @@ def test_amd_host_tdm_load(target):
     desc = gluon.amd.cdna5.TensorDescriptor.from_tensor(ptr, block_shape=(16, 64), layout=layout)
     module = run_parser(amd_host_tdm_load_kernel, *make_args(desc), target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.padded_shared<[32:+4] {order = [1, 0], shape = [16, 64]}>
 #smem = #ttg.shared_memory
@@ -5241,7 +5242,7 @@ def test_amd_tdm_store(target):
     ptr = MockTensor(ttgl.float16)
     module = run_parser(amd_tdm_store_kernel, *make_args(ptr), target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory
@@ -5291,7 +5292,7 @@ def test_amd_tdm_gather(target):
     ptr = MockTensor(ttgl.float16)
     module = run_parser(amd_tdm_gather_kernel, *make_args(ptr), target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
 #shared = #ttg.padded_shared<[32:+4] {order = [1, 0], shape = [16, 64]}>
 #smem = #ttg.shared_memory
@@ -5338,7 +5339,7 @@ def test_amd_tdm_scatter(target):
     ptr = MockTensor(ttgl.float16)
     module = run_parser(amd_tdm_scatter_kernel, *make_args(ptr), target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory
@@ -5379,7 +5380,7 @@ def test_amd_tdm_load_pred(target):
     ptr = MockTensor(ttgl.float16)
     module = run_parser(amd_tdm_load_pred_kernel, *make_args(ptr, 32), target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #shared = #ttg.padded_shared<[32:+4] {order = [1, 0], shape = [64, 64]}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
@@ -5431,7 +5432,7 @@ def amd_mbarrier_kernel():
 def test_amd_mbarrier(target):
     mod = run_parser(amd_mbarrier_kernel, target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
@@ -5457,7 +5458,7 @@ def test_amd_async_copy_mbarrier(target):
     ptr = MockTensor(ttgl.float16)
     mod = run_parser(amd_async_copy_mbarrier_kernel, *make_args(ptr), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
@@ -5494,7 +5495,7 @@ def amd_cluster_barrier_arrive_kernel():
 def test_amd_cluster_barrier_arrive(target):
     mod = run_parser(amd_cluster_barrier_arrive_kernel, *make_args(num_ctas=2), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @amd_cluster_barrier_arrive_kernel() attributes {noinline = false} {
     amdg.cluster_barrier_arrive
@@ -5513,7 +5514,7 @@ def amd_cluster_barrier_wait_kernel():
 def test_amd_cluster_barrier_wait(target):
     mod = run_parser(amd_cluster_barrier_wait_kernel, *make_args(num_ctas=2), target=target)
     expecttest.assert_expected_inline(
-        anonymize_ir(mod.str_nodebug()), """\
+        anonymize_ir(mod.operation.get_asm()), """\
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @amd_cluster_barrier_wait_kernel() attributes {noinline = false} {
     amdg.cluster_barrier_wait
@@ -5529,7 +5530,7 @@ def test_amd_tdm_load_mbarrier(target):
     ptr = MockTensor(ttgl.float16)
     module = run_parser(amd_tdm_load_mbarrier_kernel, *make_args(ptr), target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.padded_shared<[32:+4] {order = [1, 0], shape = [16, 64]}>
 #shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
@@ -5579,7 +5580,7 @@ def test_nv_tma_descriptor_load_kernel(target):
     ptr = MockTensor(ttgl.float32)
     module = run_parser(nv_tma_descriptor_load_kernel, *make_args(ptr), target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32}>
 #shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
@@ -5627,7 +5628,7 @@ def test_nv_tma_descriptor_store_kernel(target):
     ptr = MockTensor(ttgl.float32)
     module = run_parser(nv_tma_descriptor_store_kernel, *make_args(ptr), target)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
@@ -5688,7 +5689,7 @@ def test_nv_tma_descriptor_reduce_kernel(target, op_name, kind):
 
     ptr = MockTensor(ttgl.int32)
     module = run_parser(nv_tma_descriptor_reduce_kernel, *make_args(ptr, op_name), target)
-    ttgir = anonymize_ir(module.str_nodebug())
+    ttgir = anonymize_ir(module.operation.get_asm())
     assert f"ttng.async_tma_reduce {kind}," in ttgir
     assert "ttng.async_tma_copy_local_to_global" not in ttgir
 
@@ -5722,7 +5723,7 @@ def test_auto_layout_convert_store_val():
     output = MockTensor(ttgl.float32)
     module = run_parser(kernel, *make_args(output, XBLOCK, YBLOCK))
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [32, 1], warpsPerCTA = [2, 2], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
@@ -5776,7 +5777,7 @@ def test_auto_layout_convert_store_ptr():
     output = MockTensor(ttgl.float32)
     module = run_parser(kernel, *make_args(output, XBLOCK, YBLOCK))
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [32, 1], warpsPerCTA = [2, 2], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
@@ -5824,7 +5825,7 @@ def test_compute_efficient_padded_shared_layout_op_a_fp16():
 
     module = run_parser(kernel, *make_args(num_warps=4), target=HIP_TARGET_CDNA4)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #shared = #ttg.padded_shared<[512:+16] {offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [16, 0], [32, 0], [64, 0], [1, 0], [2, 0], [4, 0], [8, 0]], block = []}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
@@ -5849,7 +5850,7 @@ def test_compute_efficient_padded_shared_layout_op_b_fp8():
 
     module = run_parser(kernel, *make_args(num_warps=4), target=HIP_TARGET_CDNA4)
     expecttest.assert_expected_inline(
-        anonymize_ir(module.str_nodebug()), """\
+        anonymize_ir(module.operation.get_asm()), """\
 #shared = #ttg.padded_shared<[1024:+32] {offset = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0], [64, 0], [0, 16], [0, 32], [0, 64], [0, 1], [0, 2], [0, 4], [0, 8]], block = []}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 64 : i32} {
@@ -5934,7 +5935,7 @@ def make_tma_cache_policy_desc(rank=2, kind="load", multicast=False):
 def test_tma_cache_policy_frontend_generic(kind, policy):
     desc = make_tma_cache_policy_desc(kind=kind)
     mod = run_parser(tma_cache_policy_kernel, *make_args(desc, False, policy, kind, False), target=BLACKWELL_TARGET)
-    text = mod.str_nodebug()
+    text = mod.operation.get_asm()
     if policy is None or policy.eviction_policy == "evict_normal":
         assert "cachePolicy" not in text
     else:
@@ -5953,7 +5954,7 @@ def test_tma_cache_policy_frontend_typed(kind, primary, fraction, secondary):
     policy = hopper.CachePolicy(l2=hopper.FractionalEvictionPolicy(primary, fraction, secondary))
     desc = make_tma_cache_policy_desc(kind=kind)
     mod = run_parser(tma_cache_policy_kernel, *make_args(desc, False, policy, kind, False), target=BLACKWELL_TARGET)
-    text = mod.str_nodebug()
+    text = mod.operation.get_asm()
     assert f"l2_primary = {primary}" in text
     assert f"l2_secondary = {secondary}" in text
     assert f"l2_fraction = {fraction:.6e} : f32" in text

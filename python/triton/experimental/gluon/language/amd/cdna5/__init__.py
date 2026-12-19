@@ -1,16 +1,21 @@
+from triton._C.libtriton import gluon_ir
 from triton.runtime.jit import constexpr_function
-from triton._C.libtriton.gluon_ir import get_amd_wmma_scale_layout as _get_wmma_scale_layout
 
-from ..._core import builtin, int8, uint8, int32, float8e4nv, tensor, _unwrap_if_constexpr
-from .._ops import (_load_shared_fp4_repacked, _wmma, _verify_wmma, _mma_scaled, _scaled_upcast, scaled_downcast,
-                    get_scaled_upcast_fp4_scale_layout)
+from ..._core import _unwrap_if_constexpr, builtin, float8e4nv, int8, int32, tensor, uint8
+from ..._ir import layout_context
 from .._layouts import AMDWMMALayout
+from .._ops import (
+    _load_shared_fp4_repacked,
+    _mma_scaled,
+    _scaled_upcast,
+    _verify_wmma,
+    _wmma,
+    get_scaled_upcast_fp4_scale_layout,
+    scaled_downcast,
+)
 from ..cdna3 import buffer_load, buffer_store
+from . import async_copy, cluster, mbarrier, tdm
 from ._layouts import PartitionedSharedLayout, make_partitioned_dot_layouts
-from . import tdm
-from . import async_copy
-from . import mbarrier
-from . import cluster
 
 __all__ = [
     "async_copy", "tdm", "mbarrier", "cluster", "wmma", "wmma_scaled", "scaled_upcast", "scaled_downcast",
@@ -157,8 +162,9 @@ def load_shared_fp4_repacked(mem_desc, layout, _semantic=None):
     return _load_shared_fp4_repacked(mem_desc, layout, _semantic, parent_type=AMDWMMALayout)
 
 
-def _get_wmma_scale_layout_impl(*args, **kwargs):
-    return _get_wmma_scale_layout(*args, **kwargs)
+def _get_wmma_scale_layout_impl(layout, shape, scale_factor):
+    with layout_context():
+        return gluon_ir.get_amd_wmma_scale_layout(layout._to_ir(), shape, scale_factor)
 
 
 _get_wmma_scale_layout_impl.__triton_builtin__ = True
@@ -177,14 +183,5 @@ def get_wmma_scale_layout(dot_operand_layout, shape, scale_factor=32):
         DistributedLinearLayout: The scale layout.
     """
     assert scale_factor in (16, 32), "Only support 16 or 32 scale factor"
-    op_idx = dot_operand_layout.operand_index
-    parent = dot_operand_layout.parent
-    assert isinstance(parent, AMDWMMALayout), "Expected parent to be an instance of AMDWMMALayout"
-    mdim = parent.instr_shape[0]
-    ndim = parent.instr_shape[1]
-    transposed = parent.transposed
-    reg_bases = parent.reg_bases
-    warp_bases = parent.warp_bases
-    cga_bases = [list(basis) for basis in dot_operand_layout.cga_layout]
-    return _get_wmma_scale_layout_impl(op_idx, shape, mdim, ndim, transposed, scale_factor, reg_bases, warp_bases,
-                                       cga_bases)
+    assert isinstance(dot_operand_layout.parent, AMDWMMALayout), "Expected parent to be an instance of AMDWMMALayout"
+    return _get_wmma_scale_layout_impl(dot_operand_layout, shape, scale_factor)

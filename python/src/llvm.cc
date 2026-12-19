@@ -1,3 +1,5 @@
+#include "mlir/Bindings/Python/NanobindAdaptors.h"
+#include "mlir/CAPI/IR.h"
 #include "mlir/IR/BuiltinOps.h" // mlir::ModuleOp
 #include "mlir/Target/LLVMIR/LLVMTranslationInterface.h"
 #include "mlir/Target/LLVMIR/ModuleTranslation.h"
@@ -581,9 +583,9 @@ void init_triton_llvm(py::module_ &m) {
 
   m.def(
       "to_module",
-      [](mlir::ModuleOp &mod, llvm::LLVMContext &ctx) {
+      [](MlirModule mod, llvm::LLVMContext &ctx) {
         std::unique_ptr<llvm::Module> llvmMod =
-            mlir::translateModuleToLLVMIR(mod, ctx);
+            mlir::translateModuleToLLVMIR(unwrap(mod), ctx);
         if (!llvmMod) {
           throw std::runtime_error("failed to translate module to LLVM IR");
         }

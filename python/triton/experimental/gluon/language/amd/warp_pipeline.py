@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from triton.experimental.gluon.language import _ir as ir
+
 
 class warp_pipeline_stage:
     """
@@ -75,5 +77,5 @@ class warp_pipeline_stage:
             return False
         marker = self.label if self.label is not None else "cluster"
         prio = self.priority if self.priority is not None else -1
-        self._semantic.builder.create_warp_pipeline_border(marker, prio)
+        ir.sched_barrier(marker, prio)
         return False

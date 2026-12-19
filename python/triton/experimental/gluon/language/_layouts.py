@@ -1,11 +1,12 @@
-from dataclasses import dataclass, field
 import itertools
 import math
+from dataclasses import dataclass, field
 from typing import List
 
+from triton._C.mlir.ir import Attribute
+from triton.experimental.gluon.language import _ir as ir
 from triton.language.core import _unwrap_if_constexpr, _unwrap_shape, constexpr_type
 from triton.runtime.jit import constexpr_function
-from triton._C.libtriton import gluon_ir
 
 
 class DistributedLayout:
@@ -21,18 +22,21 @@ class DistributedLayout:
     def rank(self):
         raise NotImplementedError("DistributedLayout subclasses must define rank")
 
+    def _assembly(self):
+        return str(self._to_ir())
+
     def format_tensor_view(self, shape: list[int]) -> str:
-        return gluon_ir.get_layout_view(self, [_unwrap_if_constexpr(s) for s in shape], False)
+        return ir.layout_view(self, [_unwrap_if_constexpr(s) for s in shape], False)
 
     def format_hardware_view(self, shape: list[int]) -> str:
-        return gluon_ir.get_layout_view(self, [_unwrap_if_constexpr(s) for s in shape], True)
+        return ir.layout_view(self, [_unwrap_if_constexpr(s) for s in shape], True)
 
 
 @dataclass(frozen=True)
 class AutoLayout(DistributedLayout):
 
-    def _to_ir(self, builder):
-        return builder.get_auto_layout()
+    def _to_ir(self):
+        return Attribute.parse("#gluon.auto_encoding")
 
     def mangle(self):
         return "AL"
@@ -45,8 +49,8 @@ class AutoLayout(DistributedLayout):
 @dataclass(frozen=True)
 class CoalescedLayout(DistributedLayout):
 
-    def _to_ir(self, builder):
-        return builder.get_coalesced_layout()
+    def _to_ir(self):
+        return Attribute.parse("#gluon.coalesced_encoding")
 
     def mangle(self):
         return "CL"
@@ -86,14 +90,9 @@ class BlockedLayout(DistributedLayout):
         assert len(self.warps_per_cta) == rank
         assert len(self.order) == rank
 
-    def _to_ir(self, builder):
-        return builder.get_blocked_layout(
-            self.size_per_thread,
-            self.threads_per_warp,
-            self.warps_per_cta,
-            self.order,
-            self.cga_layout,
-        )
+    def _to_ir(self):
+        return ir.encoding("blocked", sizePerThread=self.size_per_thread, threadsPerWarp=self.threads_per_warp,
+                           warpsPerCTA=self.warps_per_cta, order=self.order, CGALayout=self.cga_layout or None)
 
     def mangle(self) -> str:
 
@@ -134,11 +133,8 @@ class SliceLayout(DistributedLayout):
         super().__setattr__("dim", _unwrap_if_constexpr(self.dim))
         super().__setattr__("parent", _unwrap_if_constexpr(self.parent))
 
-    def _to_ir(self, builder):
-        return builder.get_slice_layout(
-            self.dim,
-            self.parent._to_ir(builder),
-        )
+    def _to_ir(self):
+        return ir.encoding("slice", dim=self.dim, parent=self.parent._assembly())
 
     def mangle(self) -> str:
         return f"SL{self.dim}_{self.parent.mangle()}SL"
@@ -198,9 +194,8 @@ class DistributedLinearLayout(DistributedLayout):
         for basis in self.block_bases:
             assert len(basis) == rank
 
-    def _to_ir(self, builder):
-        return builder.get_distributed_linear_layout(self.reg_bases, self.lane_bases, self.warp_bases, self.block_bases,
-                                                     self.shape)
+    def _to_ir(self):
+        return ir.linear(self.reg_bases, self.lane_bases, self.warp_bases, self.block_bases)
 
     def mangle(self):
         return f"DLL{self.reg_bases}_{self.lane_bases}_{self.warp_bases}_{self.block_bases}_{self.shape}DLL"
@@ -238,8 +233,9 @@ class DotOperandLayout(DistributedLayout):
         super().__setattr__("parent", _unwrap_if_constexpr(self.parent))
         super().__setattr__("k_width", _unwrap_if_constexpr(self.k_width))
 
-    def _to_ir(self, builder):
-        return builder.get_dot_operand_layout(self.operand_index, self.parent._to_ir(builder), self.k_width)
+    def _to_ir(self):
+        return ir.encoding("dot_op", opIdx=self.operand_index, parent=self.parent._assembly(), kWidth=self.k_width
+                           or None)
 
     def mangle(self) -> str:
         return f"DO{self.operand_index}_{self.parent.mangle()}_{self.k_width}DO"
@@ -293,13 +289,10 @@ class NVMMADistributedLayout(DistributedLayout):
         super().__setattr__("instr_shape", _unwrap_if_constexpr(self.instr_shape))
         super().__setattr__("cga_layout", _unwrap_if_constexpr(self.cga_layout))
 
-    def _to_ir(self, builder):
-        return builder.get_mma_layout(
-            self.version,
-            self.warps_per_cta,
-            self.cga_layout,
-            self.instr_shape,
-        )
+    def _to_ir(self):
+        return ir.encoding("nvidia_mma", versionMajor=self.version[0], versionMinor=self.version[1],
+                           warpsPerCTA=self.warps_per_cta, CGALayout=self.cga_layout or None,
+                           instrShape=self.instr_shape)
 
     def mangle(self) -> str:
         cga_layout = "_".join("~".join(map(str, vec)) for vec in self.cga_layout) if self.cga_layout else ""
@@ -324,10 +317,10 @@ class SharedLayout:
         return constexpr_type(self)
 
     def format_tensor_view(self, shape: list[int]) -> str:
-        return gluon_ir.get_layout_view(self, [_unwrap_if_constexpr(s) for s in shape], False)
+        return ir.layout_view(self, [_unwrap_if_constexpr(s) for s in shape], False)
 
     def format_hardware_view(self, shape: list[int]) -> str:
-        return gluon_ir.get_layout_view(self, [_unwrap_if_constexpr(s) for s in shape], True)
+        return ir.layout_view(self, [_unwrap_if_constexpr(s) for s in shape], True)
 
 
 @constexpr_function
@@ -394,15 +387,10 @@ class NVMMASharedLayout(SharedLayout):
             assert self.swizzle_byte_width == 128, "fp4_padded only supports 128 byte swizzling"
             assert self.element_bitwidth == 8, "fp4_padded is only supported for element_bitwidth=8"
 
-    def _to_ir(self, builder):
-        return builder.get_nvmma_shared_layout(
-            self.swizzle_byte_width,
-            self.element_bitwidth,
-            self.transposed,
-            self.fp4_padded,
-            self.cga_layout,
-            self.rank,
-        )
+    def _to_ir(self):
+        return ir.encoding("nvmma_shared", swizzlingByteWidth=self.swizzle_byte_width,
+                           elementBitWidth=self.element_bitwidth, transposed=self.transposed, fp4Padded=self.fp4_padded
+                           or None, CGALayout=self.cga_layout or None, rank=self.rank)
 
     @staticmethod
     @constexpr_function
@@ -477,14 +465,9 @@ class SwizzledSharedLayout(SharedLayout):
         super().__setattr__("order", _unwrap_if_constexpr(self.order))
         super().__setattr__("cga_layout", _unwrap_if_constexpr(self.cga_layout))
 
-    def _to_ir(self, builder):
-        return builder.get_swizzled_shared_layout(
-            self.vec,
-            self.per_phase,
-            self.max_phase,
-            self.order,
-            self.cga_layout,
-        )
+    def _to_ir(self):
+        return ir.encoding("swizzled_shared", vec=self.vec, perPhase=self.per_phase, maxPhase=self.max_phase,
+                           order=self.order, CGALayout=self.cga_layout or None)
 
     def mangle(self) -> str:
 
@@ -580,9 +563,9 @@ class PaddedSharedLayout(SharedLayout):
 
         self.verify()
 
-    def _to_ir(self, builder):
+    def _to_ir(self):
         intervals, paddings = zip(*self.interval_padding_pairs)
-        return builder.get_padded_shared_layout(intervals, paddings, self.offset_bases, self.cga_layout, self.shape)
+        return ir.padded_shared(intervals, paddings, self.offset_bases, self.cga_layout)
 
     def mangle(self) -> str:
         return f"PaddedShared_{self.interval_padding_pairs}_{self.offset_bases}_{self.cga_layout}_{self.shape}_PaddedShared"
@@ -650,8 +633,8 @@ class SharedLinearLayout(SharedLayout):
         assert self.alignment > 0 and (self.alignment & (self.alignment - 1)) == 0, \
             "SharedLinearLayout alignment must be a positive power of two"
 
-    def _to_ir(self, builder):
-        return builder.get_shared_linear_layout(self.offset_bases, self.block_bases, self.alignment)
+    def _to_ir(self):
+        return ir.shared_linear(self.offset_bases, self.block_bases, self.alignment)
 
     def mangle(self) -> str:
         return f"SharedLinear_{self.offset_bases}_{self.block_bases}_{self.alignment}_SharedLinear"

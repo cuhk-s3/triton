@@ -1,6 +1,9 @@
-from ..._core import ir, builtin, _unwrap_if_constexpr, _normalize_cache_policy
-from ..._semantic import _check
+from triton._C.mlir.dialects import amdg_ops as amdg
+from triton._C.mlir.dialects import ttg_ops as ttg
 from triton.experimental.gluon.language._layouts import DistributedLayout
+
+from ..._core import _normalize_cache_policy, _unwrap_if_constexpr, builtin
+from ..._semantic import _check
 from ..cdna4.async_copy import commit_group, wait_group
 
 __all__ = ["global_to_shared", "shared_to_global", "commit_group", "wait_group", "mbarrier_arrive"]
@@ -35,12 +38,12 @@ def global_to_shared(smem, pointer, mask=None, other=None, cache_modifier="", _s
         other = _semantic.to_tensor(other)
         other = _semantic.cast(other, pointer.dtype.element_ty)
         pointer, other = _semantic.broadcast_impl_value(pointer, other)
-    mask_handle = mask.handle if mask is not None else ir.value()
-    other_handle = other.handle if other is not None else ir.value()
+    mask_handle = mask.handle if mask is not None else None
+    other_handle = other.handle if other is not None else None
     cache_policy = _normalize_cache_policy(None, cache_modifier, None)
-    cache_policy = cache_policy._to_ir(_semantic.builder)
-    _semantic.builder.create_async_copy_global_to_local(smem.handle, pointer.handle, mask_handle, other_handle,
-                                                        cache_policy, False)
+    cache_policy = cache_policy._to_ir()
+    ttg.async_copy_global_to_local(pointer.handle, smem.handle, mask=mask_handle, other=other_handle,
+                                   cache_policy=cache_policy, is_volatile=False, contiguity=1)
 
 
 @builtin
@@ -66,10 +69,11 @@ def shared_to_global(pointer, smem, mask=None, cache_modifier="", _semantic=None
     mask = _unwrap_if_constexpr(mask)
     if mask is not None:
         pointer, mask = _semantic.broadcast_impl_value(pointer, mask)
-    mask_handle = mask.handle if mask is not None else ir.value()
+    mask_handle = mask.handle if mask is not None else None
     cache_policy = _normalize_cache_policy(None, cache_modifier, None)
-    cache_policy = cache_policy._to_ir(_semantic.builder)
-    _semantic.builder.create_async_copy_local_to_global(smem.handle, pointer.handle, mask_handle, cache_policy)
+    cache_policy = cache_policy._to_ir()
+    amdg.async_copy_local_to_global(smem.handle, pointer.handle, mask=mask_handle, cache_policy=cache_policy,
+                                    contiguity=1)
 
 
 @builtin
@@ -80,4 +84,4 @@ def mbarrier_arrive(mbarrier, _semantic=None):
     Args:
         mbarrier (shared_memory_descriptor): Barrier object to arrive on.
     """
-    _semantic.builder.create_async_copy_lds_barrier_arrive(mbarrier.handle)
+    amdg.async_copy_mbarrier_arrive(mbarrier.handle)

@@ -83,7 +83,7 @@ def run_filecheck_test(kernel_fn, args=(), kwargs={}, target=stub_target):
         raise ValueError("kernel function must have a docstring with FileCheck template")
     mlir_module = run_parser(kernel_fn, args=args, kwargs=kwargs, target=target)
 
-    run_filecheck("placeholder", mlir_module.str_nodebug(), check_template)
+    run_filecheck("placeholder", mlir_module.operation.get_asm(), check_template)
 
 
 def filecheck_test(fn):

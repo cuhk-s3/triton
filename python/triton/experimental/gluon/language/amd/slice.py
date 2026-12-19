@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from triton._C.mlir.dialects import amdg_ops as amdg
 from triton.experimental.gluon.language import _core as ttgl
 from triton.experimental.gluon.language._semantic import _check
 
-from .._core import builtin, _unwrap_if_constexpr
+from .._core import _unwrap_if_constexpr, builtin
 
 __all__ = ["slice"]
 
@@ -39,5 +40,5 @@ def slice(source, shape, offsets, _semantic=None):
                lambda: f"slice: offset {offsets} + shape {shape} exceeds source shape {src_shape}")
 
     ret_ty = ttgl.distributed_type(source.dtype, shape, source.type.layout)
-    handle = _semantic.builder.create_extract_slice(ret_ty.to_ir(_semantic.builder), source.handle, offsets)
+    handle = amdg.extract_slice(ret_ty.to_ir(_semantic.options), source.handle, offsets)
     return ttgl.tensor(handle, ret_ty)

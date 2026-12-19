@@ -1,21 +1,25 @@
 from __future__ import annotations
-from typing import Tuple, List, TYPE_CHECKING
 
 from dataclasses import dataclass, field
-from triton.runtime.jit import constexpr_function
+from typing import TYPE_CHECKING, List, Tuple
+
+from triton._C.libtriton import gluon_ir
+from triton._C.mlir.ir import RankedTensorType, Type, Value
+from triton._C.mlir.dialects import tt_enums, ttng_enums
+from triton._C.mlir.dialects import ttg_ops as ttg
+from triton._C.mlir.dialects import ttng_ops as ttng
 from triton.experimental.gluon.language import _core as ttgl
-from triton.experimental.gluon.language._core import builtin, base_type, base_value, _unwrap_if_constexpr
+from triton.experimental.gluon.language import _ir as ir
+from triton.experimental.gluon.language._core import _unwrap_if_constexpr, base_type, base_value, builtin
 from triton.experimental.gluon.language._semantic import _check, _compute_tmem_reg_layout
+from triton.runtime.jit import constexpr_function
 
-from . import tma
-from . import clc
-from ..hopper import async_store, cluster, fence_async_shared, mbarrier
 from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, mma_v2
+from ..hopper import async_store, cluster, fence_async_shared, mbarrier
+from . import clc, tma
 
-from triton._C.libtriton import ir
-import triton._C.libtriton.gluon_ir as gluon_ir
 if TYPE_CHECKING:
-    from triton._C.libtriton.gluon_ir import GluonOpBuilder
+
     from ..._semantic import GluonSemantic
 
 __all__ = [
@@ -87,10 +91,12 @@ def _packed_arith(operation, operands, dtype, semantic):
             _, operand = semantic.broadcast_impl_value(reference, operand)
         normalized.append(operand.handle)
 
-    builder = semantic.builder
     result_type = dtype if reference is None else reference.type.with_element_ty(dtype)
-    result_ir_type = result_type.to_ir(builder)
-    handle = builder.create_packed_arith(result_ir_type, operation, normalized)
+    result_ir_type = result_type.to_ir(semantic.options)
+    handle = ttng.packed_arith(
+        result_ir_type if isinstance(result_ir_type, RankedTensorType) else ir.fp4_type(
+            normalized[0], result_ir_type,
+            len(normalized[0].type.shape) - 1), ttng_enums.PackedArithOpKind[operation.upper()], normalized)
     return semantic._wrap_handle_infer_layout(handle, dtype, shape)
 
 
@@ -164,8 +170,8 @@ class TensorMemoryLayout:
         assert self.col_stride >= 1 and (self.col_stride &
                                          (self.col_stride - 1)) == 0, "tensor memory col_stride must be a power of two"
 
-    def _to_ir(self, builder):
-        return builder.get_tensor_memory_layout(
+    def _to_ir(self):
+        return ir.tensor_memory(
             self.block,
             self.col_stride,
             [list(basis) for basis in self.cga_layout],
@@ -201,8 +207,8 @@ class TensorMemoryScalesLayout:
         super().__setattr__("cga_layout", _unwrap_if_constexpr(self.cga_layout))
         assert all(len(basis) == 2 for basis in self.cga_layout)
 
-    def _to_ir(self, builder):
-        return builder.get_tensor_memory_scales_layout([list(basis) for basis in self.cga_layout])
+    def _to_ir(self):
+        return ir.tensor_memory_scales([list(basis) for basis in self.cga_layout])
 
     def mangle(self) -> str:
         cga_layout_str = "_".join("~".join(map(str, basis)) for basis in self.cga_layout)
@@ -221,7 +227,7 @@ class _TensorMemoryLinearLayout:
     cols: List[List[int]]
     shape: List[int]
 
-    def _to_ir(self, builder):
+    def _to_ir(self):
         raise RuntimeError("TensorMemoryLinearLayout is print-only; IR materialization is unsupported")
 
     def mangle(self):
@@ -252,20 +258,20 @@ class tensor_memory_descriptor_type(base_type):
         self.alloc_shape = _unwrap_if_constexpr(alloc_shape)
         assert isinstance(self.layout, (TensorMemoryLayout, TensorMemoryScalesLayout))
 
-    def to_ir(self, builder: GluonOpBuilder) -> None:
-        return builder.get_tensor_mem_desc_ty(
-            self.element_ty.to_ir(builder),
+    def to_ir(self, options=None) -> Type:
+        return ir.tmem_desc(
+            self.element_ty.to_ir(options),
             self.shape,
-            self.layout._to_ir(builder),
+            self.layout._to_ir(),
             self.alloc_shape,
         )
 
-    def _unflatten_ir(self, handles: List[ir.Value], cursor: int) -> Tuple[tensor_memory_descriptor, int]:
+    def _unflatten_ir(self, handles: List[Value], cursor: int) -> Tuple[tensor_memory_descriptor, int]:
         value = tensor_memory_descriptor(handles[cursor], self.element_ty, self.shape, self.layout, self.alloc_shape)
         return value, cursor + 1
 
-    def _flatten_ir_types(self, builder: GluonOpBuilder, out: List[ir.type]) -> None:
-        out.append(self.to_ir(builder))
+    def _flatten_ir_types(self, options, out: List[Type]) -> None:
+        out.append(self.to_ir(options))
 
     def __str__(self) -> str:
         return f"tensor_memory_descriptor<{self.element_ty}, {self.shape}, {self.layout}>"
@@ -321,10 +327,11 @@ class tensor_memory_descriptor(base_value):
         self.handle = handle
         self.type = tensor_memory_descriptor_type(element_ty, shape, layout, alloc_shape)
 
-    def _set_name(self, builder: ir.builder, name: str) -> None:
-        self.handle.set_loc(builder.create_name_loc(name, self.handle.get_loc()))
+    def _set_name(self, name: str) -> None:
+        from triton.language._ir import set_name
+        set_name(self.handle, name)
 
-    def _flatten_ir(self, handles: List[ir.value]) -> None:
+    def _flatten_ir(self, handles: List[Value]) -> None:
         handles.append(self.handle)
 
     @property
@@ -382,8 +389,7 @@ class tensor_memory_descriptor(base_value):
             layout = self.get_reg_layout(_semantic=_semantic, _generator=_generator)
         layout = _unwrap_if_constexpr(layout)
         ret_ty = ttgl.distributed_type(self.dtype, self.shape, layout)
-        builder = _semantic.builder
-        handle = builder.create_tmem_load(ret_ty.to_ir(builder), self.handle)
+        handle = ir.tmem_load(ret_ty.to_ir(_semantic.options), self.handle)[0]
         return ttgl.tensor(handle, ret_ty)
 
     def _load_red(self, layout, red_op, abs, propagate_nan, _semantic: GluonSemantic, _generator=None):
@@ -397,10 +403,9 @@ class tensor_memory_descriptor(base_value):
         propagate_nan = _unwrap_if_constexpr(propagate_nan)
 
         ret_ty = ttgl.distributed_type(self.dtype, self.shape, layout)
-        builder = _semantic.builder
 
-        result, reduced, red_layout = builder.create_tmem_load(ret_ty.to_ir(builder), self.handle, red_op, abs_flag,
-                                                               propagate_nan)
+        result, reduced = ir.tmem_load(ret_ty.to_ir(_semantic.options), self.handle, red_op, abs_flag, propagate_nan)
+        red_layout = gluon_ir.get_gluon_layout_from_tensor(_semantic.is_rubin, reduced)
 
         red_shape = [self.shape[0]]  # [M] for [M,N] input
         red_ty = ttgl.distributed_type(self.dtype, red_shape, red_layout)
@@ -408,8 +413,8 @@ class tensor_memory_descriptor(base_value):
         return (ttgl.tensor(result, ret_ty), ttgl.tensor(reduced, red_ty))
 
     @builtin
-    def load_min(self, layout=None, abs=False, propagate_nan=ir.PROPAGATE_NAN.NONE, _semantic: GluonSemantic = None,
-                 _generator=None):
+    def load_min(self, layout=None, abs=False, propagate_nan=tt_enums.PropagateNan.NONE,
+                 _semantic: GluonSemantic = None, _generator=None):
         """
         Load a tensor from tensor memory with MIN reduction along the N-dimension.
 
@@ -424,11 +429,11 @@ class tensor_memory_descriptor(base_value):
             tuple: A tuple containing (tensor, reduced_tensor) where tensor is the loaded data
                    and reduced_tensor is the result of MIN reduction along the N-dimension of loaded data
         """
-        return self._load_red(layout, gluon_ir.TMEM_LOAD_REDUCE_MODIFIER.MIN, abs, propagate_nan, _semantic, _generator)
+        return self._load_red(layout, ttng_enums.TMEMLoadReduceModifier.MIN, abs, propagate_nan, _semantic, _generator)
 
     @builtin
-    def load_max(self, layout=None, abs=False, propagate_nan=ir.PROPAGATE_NAN.NONE, _semantic: GluonSemantic = None,
-                 _generator=None):
+    def load_max(self, layout=None, abs=False, propagate_nan=tt_enums.PropagateNan.NONE,
+                 _semantic: GluonSemantic = None, _generator=None):
         """
         Load a tensor from tensor memory with MAX reduction along the N-dimension.
 
@@ -443,7 +448,7 @@ class tensor_memory_descriptor(base_value):
             tuple: A tuple containing (tensor, reduced_tensor) where tensor is the loaded data
                    and reduced_tensor is the result of MAX reduction along the N-dimension of loaded data.
         """
-        return self._load_red(layout, gluon_ir.TMEM_LOAD_REDUCE_MODIFIER.MAX, abs, propagate_nan, _semantic, _generator)
+        return self._load_red(layout, ttng_enums.TMEMLoadReduceModifier.MAX, abs, propagate_nan, _semantic, _generator)
 
     @builtin
     def store(self, value, pred=True, _semantic: GluonSemantic = None) -> None:
@@ -458,7 +463,7 @@ class tensor_memory_descriptor(base_value):
         pred = _semantic.to_tensor(pred)
         assert value.shape == self.shape, f"source shape {value.shape} does not match destination shape {self.shape}"
         assert value.dtype == self.dtype, f"source dtype {value.dtype} does not match destination dtype {self.dtype}"
-        _semantic.builder.create_tmem_store(self.handle, value.handle, pred.handle)
+        ttng.tmem_store(None, self.handle, value.handle, pred.handle)
 
     @builtin
     def slice(self, start, length, dim=1, _semantic: GluonSemantic = None) -> None:
@@ -483,8 +488,7 @@ class tensor_memory_descriptor(base_value):
         shape[dim] = length
         layout = self.type.layout
         ret = tensor_memory_descriptor(None, self.dtype, shape, layout, self.type.alloc_shape)
-        builder = _semantic.builder
-        ret.handle = builder.create_tmem_subslice(ret.type.to_ir(builder), self.handle, start, dim)
+        ret.handle = ttng.tmem_subslice(ret.type.to_ir(_semantic.options), self.handle, start, dim=dim)
         return ret
 
     @builtin
@@ -499,11 +503,10 @@ class tensor_memory_descriptor(base_value):
             tensor_memory_descriptor: Descriptor for the indexed subview.
         """
         index = _semantic.to_tensor(index)
-        builder = _semantic.builder
         shape = self.shape[1:]
         layout = self.layout
         ret = tensor_memory_descriptor(None, self.dtype, shape, layout, shape)
-        ret.handle = builder.create_memdesc_index(ret.type.to_ir(builder), self.handle, index.handle)
+        ret.handle = ttg.memdesc_index(ret.type.to_ir(_semantic.options), self.handle, index.handle)
         return ret
 
     @builtin
@@ -525,7 +528,7 @@ class tensor_memory_descriptor(base_value):
         layout = self.layout if layout is None else _unwrap_if_constexpr(layout)
 
         ty = tensor_memory_descriptor_type(dtype, shape, layout, shape)
-        handle = _semantic.builder.create_memdesc_reinterpret(ty.to_ir(_semantic.builder), self.handle)
+        handle = ttg.memdesc_reinterpret(ty.to_ir(_semantic.options), self.handle)
         return tensor_memory_descriptor(handle, **ty.__dict__)
 
 
@@ -549,8 +552,7 @@ def allocate_tensor_memory(element_ty, shape, layout, value=None, _semantic=None
     value = value.handle if value is not None else None
 
     ty = tensor_memory_descriptor_type(element_ty, shape, layout, shape)
-    builder = _semantic.builder
-    handle = builder.create_tmem_alloc(ty.to_ir(builder), value)
+    handle = ttng.tmem_alloc(ty.to_ir(_semantic.options), None, src=value)
     return tensor_memory_descriptor(handle, element_ty, shape, layout, shape)
 
 
@@ -565,7 +567,7 @@ def tcgen05_copy(src, dst, _semantic=None):
     """
     assert isinstance(src, ttgl.shared_memory_descriptor), "source must be a shared memory descriptor"
     assert isinstance(dst, tensor_memory_descriptor), "destination must be a tensor memory descriptor"
-    _semantic.builder.create_tmem_copy(src.handle, dst.handle)
+    ttng.tmem_copy(src.handle, dst.handle)
 
 
 @builtin
@@ -601,8 +603,9 @@ def tcgen05_mma(a, b, acc, *, use_acc=True, pred=True, multicast=False, mbarrier
             mbarrier_preds = _semantic._convert_to_ir_values(mbarrier_preds, require_i64=False)
 
     multicast = _unwrap_if_constexpr(multicast)
-    _semantic.builder.create_tcgen05_mma(a.handle, b.handle, acc.handle, use_acc.handle, pred.handle, mbarriers,
-                                         mbarrier_preds, acc.layout.two_ctas, multicast)
+    ttng.tc_gen5_mma(Type.parse("!ttg.async.token"), a.handle, b.handle, acc.handle, use_acc.handle, pred.handle,
+                     mbarriers, mbarrier_preds, two_ctas=acc.layout.two_ctas, multicast=multicast,
+                     is_async=bool(mbarriers))
 
 
 @builtin
@@ -648,9 +651,9 @@ def tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, *, use_acc=T
     a_type = _semantic._str_to_fp_type(a_type.value)
     b_type = _semantic._str_to_fp_type(b_type.value)
     multicast = _unwrap_if_constexpr(multicast)
-    _semantic.builder.create_tcgen05_mma_scaled(a.handle, b.handle, acc.handle, a_scale.handle, b_scale.handle, a_type,
-                                                b_type, use_acc.handle, pred.handle, mbarriers, mbarrier_preds,
-                                                acc.layout.two_ctas, multicast)
+    ttng.tc_gen5_mma_scaled(Type.parse("!ttg.async.token"), a.handle, b.handle, acc.handle, a_scale.handle,
+                            b_scale.handle, a_type, b_type, use_acc.handle, pred.handle, mbarriers, mbarrier_preds,
+                            two_ctas=acc.layout.two_ctas, multicast=multicast, is_async=False)
 
 
 @constexpr_function
@@ -708,4 +711,4 @@ def tcgen05_commit(barrier, pred=True, descs=(), _semantic=None):
     pred = _semantic.to_tensor(pred)
     descs = _unwrap_if_constexpr(descs)
     descs = [d.handle for d in descs]
-    _semantic.builder.create_tcgen05_commit(barrier.handle, pred.handle, descs)
+    ttng.tc_gen5_commit(barrier.handle, descs, pred=pred.handle)

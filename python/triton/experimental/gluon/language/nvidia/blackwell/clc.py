@@ -7,13 +7,14 @@ clusterlaunchcontrol.try_cancel instruction.
 """
 from __future__ import annotations
 
-import triton.experimental.gluon.language._core as gl
-from triton.experimental.gluon.language._core import builtin, tensor, shared_memory_descriptor, base_value, base_type
 from typing import TYPE_CHECKING, List, Tuple
 
+import triton.experimental.gluon.language._core as gl
+from triton._C.mlir.dialects import ttng_ops as ttng
+from triton.experimental.gluon.language._core import base_type, base_value, builtin, shared_memory_descriptor, tensor
+
 if TYPE_CHECKING:
-    from triton._C.libtriton.gluon_ir import GluonOpBuilder
-    from triton._C.libtriton import ir
+    from triton._C.mlir import ir
 
 __all__ = [
     "try_cancel",
@@ -33,7 +34,7 @@ def try_cancel(result: shared_memory_descriptor, barrier, _semantic=None):
 
     Only supported on SM100+ (Blackwell).
     """
-    _semantic.builder.create_clc_try_cancel(result.handle, barrier.handle)
+    ttng.clc_try_cancel(result.handle, barrier.handle)
 
 
 @builtin
@@ -47,21 +48,21 @@ def load_result(src, _semantic=None):
     Returns:
         CLCResult: Object with is_canceled() and get_first_ctaid(dim) methods
     """
-    handle = _semantic.builder.create_clc_load_result(src.handle)
+    handle = ttng.clc_load_result(src.handle)
     return clc_result(handle)
 
 
 class clc_result_type(base_type):
 
-    def to_ir(self, builder: GluonOpBuilder) -> None:
-        return builder.get_int128_ty()
+    def to_ir(self, options=None) -> ir.Type:
+        return ir.IntegerType.get_signless(128)
 
     def _unflatten_ir(self, handles: List[ir.Value], cursor: int) -> Tuple[shared_memory_descriptor, int]:
         value = clc_result(handles[cursor])
         return value, cursor + 1
 
-    def _flatten_ir_types(self, builder: GluonOpBuilder, out: List[ir.type]) -> None:
-        out.append(self.to_ir(builder))
+    def _flatten_ir_types(self, options, out: List[ir.Type]) -> None:
+        out.append(self.to_ir(options))
 
     def __str__(self) -> str:
         return "clc_result"
@@ -80,11 +81,12 @@ class clc_result(base_value):
         self.handle = handle
         self.type = clc_result_type()
 
-    def _flatten_ir(self, handles: List[ir.value]) -> None:
+    def _flatten_ir(self, handles: List[ir.Value]) -> None:
         handles.append(self.handle)
 
-    def _set_name(self, builder: ir.builder, name: str) -> None:
-        self.handle.set_loc(builder.create_name_loc(name, self.handle.get_loc()))
+    def _set_name(self, name: str) -> None:
+        from triton.language._ir import set_name
+        set_name(self.handle, name)
 
     @builtin
     def is_canceled(self, _semantic=None):
@@ -94,7 +96,7 @@ class clc_result(base_value):
         Returns:
             tensor: True if a cluster was successfully canceled, False otherwise
         """
-        handle = _semantic.builder.create_clc_is_canceled(self.handle)
+        handle = ttng.clc_is_canceled(self.handle)
         return tensor(handle, gl.int1)
 
     @builtin
@@ -108,5 +110,5 @@ class clc_result(base_value):
         Returns:
             tensor: The Program ID for the specified dimension
         """
-        handle = _semantic.builder.create_clc_get_program_id(self.handle, dim)
+        handle = ttng.clc_get_program_id(self.handle, dim)
         return tensor(handle, gl.int32)

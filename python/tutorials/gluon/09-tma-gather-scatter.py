@@ -46,7 +46,7 @@ import importlib
 import triton.experimental.gluon as gluon
 import triton.experimental.gluon.language as gl
 from triton._C.libtriton import ir, gluon_ir
-from triton._C.mlir.ir import Context
+from triton._C.mlir.ir import Context, Location
 from triton.backends.compiler import load_dialects
 
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
@@ -147,8 +147,8 @@ t7 = importlib.import_module("07-persistence")
 def to_linear_layout(layout, shape):
     context = Context()
     load_dialects(context, ir)
-    builder = gluon_ir.GluonOpBuilder(context)
-    return builder.to_linear_layout(layout._to_ir(builder), shape)
+    with context, Location.unknown():
+        return gluon_ir.to_linear_layout(False, layout._to_ir(), shape)
 
 
 if __name__ == "__main__":

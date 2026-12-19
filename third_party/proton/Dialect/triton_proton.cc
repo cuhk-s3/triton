@@ -6,7 +6,6 @@
 #include "Dialect/Proton/IR/Dialect.h"
 #include "Dialect/ProtonGPU/IR/Dialect.h"
 #include "Dialect/ProtonGPU/Transforms/Passes.h"
-#include "ir.h"
 #include "mlir/Bindings/Python/NanobindAdaptors.h"
 #include "mlir/CAPI/IR.h"
 #include "mlir/IR/Builders.h"
@@ -65,36 +64,11 @@ void init_triton_proton(py::module_ &m) {
     registry.insert<proton::gpu::ProtonGPUDialect>();
   });
 
-  m.def("get_scope_id_names", [](mlir::ModuleOp &module) {
-    return proton::ModuleScopeIdAllocation(module).getScopeIdNames();
+  m.def("get_scope_id_names", [](MlirModule module) {
+    return proton::ModuleScopeIdAllocation(unwrap(module)).getScopeIdNames();
   });
 
-  m.def("get_scope_id_parents", [](mlir::ModuleOp &module) {
-    return proton::ModuleScopeIdAllocation(module).getScopeIdParents();
+  m.def("get_scope_id_parents", [](MlirModule module) {
+    return proton::ModuleScopeIdAllocation(unwrap(module)).getScopeIdParents();
   });
-
-  // Proton operations
-  m.def("create_proton_record",
-        [](TritonOpBuilder &opBuilder, bool isStart,
-           const std::string &name) -> void {
-          auto nameAttr = mlir::StringAttr::get(opBuilder.getContext(),
-                                                llvm::StringRef(name));
-          opBuilder.create<proton::RecordOp>(isStart, nameAttr);
-        });
-
-  m.def(
-      "create_proton_allocate_event",
-      [](TritonOpBuilder &opBuilder, const std::string &name) -> mlir::Value {
-        auto nameAttr = mlir::StringAttr::get(opBuilder.getContext(), name);
-        auto op = opBuilder.create<proton::AllocateEventOp>(
-            mlir::TypeRange{mlir::IntegerType::get(opBuilder.getContext(), 32)},
-            nameAttr);
-        return op.getEvent();
-      });
-
-  m.def(
-      "create_proton_event",
-      [](TritonOpBuilder &opBuilder, bool isStart, mlir::Value event) -> void {
-        opBuilder.create<proton::EventOp>(isStart, event);
-      });
 }

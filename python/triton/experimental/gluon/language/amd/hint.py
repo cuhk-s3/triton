@@ -1,4 +1,6 @@
-from .._core import builtin, _unwrap_if_constexpr
+from triton.experimental.gluon.language import _ir as ir
+
+from .._core import _unwrap_if_constexpr, builtin
 
 __all__ = ["sched_barrier"]
 
@@ -19,15 +21,11 @@ def sched_barrier(allow=None, _semantic=None):
     if allow is None or isinstance(allow, str):
         allow = (allow, )
 
-    # map instruction classes to their corresponding masks
-    instruction_masks = {None: 0}
-    mask = 0
     for instruction in allow:
         instruction = _unwrap_if_constexpr(instruction)
         if instruction is not None and not isinstance(instruction, str):
             raise TypeError("instruction classes must be strings")
-        if instruction not in instruction_masks:
+        if instruction is not None:
             raise ValueError(f"Unsupported instruction class: {instruction!r}")
-        mask |= instruction_masks[instruction]
 
-    _semantic.builder.create_amd_sched_barrier(mask)
+    ir.sched_barrier()

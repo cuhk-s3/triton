@@ -1,3 +1,4 @@
+from triton._C.mlir.dialects import amdg_ops as amdg
 from triton.experimental.gluon.language._core import builtin
 
 __all__ = ["arrive", "wait"]
@@ -8,7 +9,7 @@ def arrive(_semantic=None):
     """
     Signals that the cluster has arrived at a cluster barrier, used to synchronize execution of CTAs within the same cluster.
     """
-    _semantic.builder.create_amd_cluster_arrive()
+    amdg.cluster_barrier_arrive()
 
 
 @builtin
@@ -19,4 +20,4 @@ def wait(_semantic=None):
     Arrive and wait operations must come in pairs. Waiting before arriving or arriving more than once
     without a corresponding wait will result in undefined behavior.
     """
-    _semantic.builder.create_amd_cluster_wait()
+    amdg.cluster_barrier_wait()

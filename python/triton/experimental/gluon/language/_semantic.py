@@ -1,12 +1,28 @@
-from typing import Sequence, List, TypeVar, Tuple, Callable
 import math
-from triton.language.semantic import TritonSemantic
-from . import _core as ttgl
-from ._layouts import AutoLayout, DistributedLayout, DistributedLinearLayout, SliceLayout, SharedLayout, CoalescedLayout, SharedLinearLayout
-from triton._C.libtriton.gluon_ir import GluonOpBuilder, compute_tmem_reg_layout
-from triton._C.libtriton import ir
+from typing import Callable, List, Sequence, Tuple, TypeVar
+
+from triton._C.libtriton import gluon_ir
+from triton._C.libtriton.gluon_ir import compute_tmem_reg_layout
+from triton._C.mlir.ir import InsertionPoint, Module, RankedTensorType
+from triton._C.mlir.dialects import gluon_ops, tt_enums
+from triton._C.mlir.dialects import tt_ops as tt
+from triton._C.mlir.dialects import ttg_ops as ttg
 from triton.compiler.code_generator import flatten_values_to_ir, unflatten_ir_values
+from triton.language import _ir as tlir
+from triton.language.semantic import TritonSemantic
 from triton.runtime.jit import BoundConstexprFunction, ConstexprFunction
+
+from . import _core as ttgl
+from . import _ir as ir
+from ._layouts import (
+    AutoLayout,
+    CoalescedLayout,
+    DistributedLayout,
+    DistributedLinearLayout,
+    SharedLayout,
+    SharedLinearLayout,
+    SliceLayout,
+)
 
 TensorTy = TypeVar("TensorTy")
 
@@ -39,14 +55,9 @@ def _compute_tmem_reg_layout(element_ty, shape, alloc_shape, layout, num_warps, 
     splitn = instr_variant == "32x32b_splitn"
     atom_variant = "32x32b" if splitn else instr_variant
 
-    layout_obj = compute_tmem_reg_layout(
-        element_ty,
-        shape,
-        alloc_shape,
-        layout,
-        num_warps,
-        atom_variant,
-    )
+    with ir.layout_context():
+        ty = ir.tmem_desc(element_ty.to_ir(), shape, layout._to_ir(), alloc_shape)
+        layout_obj = compute_tmem_reg_layout(ty, num_warps, atom_variant)
     _check(layout_obj is not None,
            lambda: f"TMEM layout '{atom_variant}' unsupported for shape {shape} and num_warps {num_warps}")
 
@@ -93,18 +104,17 @@ class GluonCallerContext:
     def mangle(self):
         return f"_NW{self.num_warps}"
 
-    def initialize_callee(self, fn, builder):
-        fn.set_attr("ttg.num-warps", builder.get_int32_attr(self.num_warps))
+    def initialize_callee(self, fn):
+        fn.attributes["ttg.num-warps"] = tlir.i32_attr(self.num_warps)
 
 
 class GluonSemantic(TritonSemantic[TensorTy]):
     tensor = ttgl.tensor
     lang = ttgl
 
-    builder: GluonOpBuilder
-
-    def __init__(self, builder: GluonOpBuilder):
-        self.builder = builder
+    @property
+    def is_rubin(self):
+        return self.options.arch == "sm107"
 
     def to_inline_asm_operand(self, arg):
         from .nvidia.blackwell import tensor_memory_descriptor
@@ -131,7 +141,7 @@ class GluonSemantic(TritonSemantic[TensorTy]):
                        lambda: "inline_asm requires explicit distributed tensor layouts")
             else:
                 _check(isinstance(ty, ttgl.dtype), lambda: "inline_asm requires scalar or distributed result types")
-            return self.builder.get_total_elems_per_thread(ty.to_ir(self.builder))
+            return gluon_ir.get_total_elems_per_thread(ty.to_ir(self.options))
 
         output_counts = [tensor_count(ty) for ty in result_types]
         input_counts = [tensor_count(arg.type) if isinstance(arg, ttgl.tensor) else 1 for arg in args]
@@ -154,16 +164,16 @@ class GluonSemantic(TritonSemantic[TensorTy]):
                 for constraint, count in zip(constraints, counts)
                 for _ in range(count))
 
-        call = self.builder.create_threadwise_inline_asm(asm, constraints, [arg.handle for arg in args],
-                                                         [ty.to_ir(self.builder) for ty in result_types], is_pure)
-        results = tuple(self.tensor(call.get_result(i), ty) for i, ty in enumerate(result_types))
+        types = [ty.to_ir(self.options) for ty in result_types]
+        call = tlir.defining_op(ttg.inline_asm(types, asm, constraints, is_pure, [arg.handle for arg in args]))
+        results = tuple(self.tensor(call.results[i], ty) for i, ty in enumerate(result_types))
         return results if multiple_outputs else results[0]
 
     def _wrap_handle_infer_layout(self, handle, scalar_ty, shape):
         if shape == []:
             ty = scalar_ty
         else:
-            ty = ttgl.distributed_type(scalar_ty, shape, self.builder.get_gluon_layout_from_tensor(handle))
+            ty = ttgl.distributed_type(scalar_ty, shape, gluon_ir.get_gluon_layout_from_tensor(self.is_rubin, handle))
         return self.tensor(handle, ty)
 
     def _wrap_tensor_infer_layout(self, tensor):
@@ -201,18 +211,21 @@ class GluonSemantic(TritonSemantic[TensorTy]):
             isinstance(layout, (AutoLayout, CoalescedLayout)) or layout.dim == axis,
             lambda: f"expected expand_dims input layout to be sliced in axis {axis} but got {layout.dim}")
 
-        handle = self.builder.create_expand_dims(input.handle, axis)
+        handle = tt.expand_dims(input.handle, axis)
         return self._wrap_handle_infer_layout(handle, input.type.scalar, dst_shape)
 
     def join(self, a: TensorTy, b: TensorTy) -> TensorTy:
         a, b = self.broadcast_impl_value(a, b)
         _check(a.shape != [], lambda: "Cannot join scalars in gluon")
-        value = super().join(a, b)
-        return self._wrap_tensor_infer_layout(value)
+        layout = gluon_ir.infer_join_layout(a.handle)
+        ret_ty = ttgl.distributed_type(a.type.scalar, [*a.shape, 2], layout)
+        return self.tensor(tt.join(ret_ty.to_ir(self.options), a.handle, b.handle), ret_ty)
 
-    def split(self, a: TensorTy) -> Tuple[TensorTy, TensorTy]:
-        lhs, rhs = super().split(a)
-        return self._wrap_tensor_infer_layout(lhs), self._wrap_tensor_infer_layout(rhs)
+    def _split_type(self, a):
+        layout = a.type.layout
+        if not isinstance(layout, (AutoLayout, CoalescedLayout)):
+            layout = SliceLayout(len(a.shape) - 1, layout)
+        return ttgl.distributed_type(a.type.scalar, a.shape[:-1], layout)
 
     def permute(self, input: TensorTy, dims: Tuple[int]) -> TensorTy:
         value = super().permute(input, dims)
@@ -231,7 +244,7 @@ class GluonSemantic(TritonSemantic[TensorTy]):
                                  f" must match the existing size ({item}) at non-singleton dimension"
                                  f" {i}: {src_shape}, {shape}")
         ret_ty = ttgl.distributed_type(input.type.scalar, shape, input.type.layout)
-        handle = self.builder.create_broadcast(input.handle, ret_ty.to_ir(self.builder))
+        handle = tt.broadcast(ret_ty.to_ir(self.options), input.handle)
         return self.tensor(handle, ret_ty)
 
     def broadcast_impl_value(self, lhs: TensorTy, rhs: TensorTy) -> TensorTy:
@@ -270,16 +283,16 @@ class GluonSemantic(TritonSemantic[TensorTy]):
         ret_ty = ttgl.distributed_type(ttgl.int32, shape, layout)
         return super().arange(start, end, ret_ty=ret_ty)
 
-    def reshape(self, input: TensorTy, dst_shape: List[int], can_reorder: bool):
+    def _reshape_type(self, input, dst_shape, can_reorder):
         _check(not can_reorder, lambda: "can_reorder is not supported in gluon")
-        value = super().reshape(input, dst_shape, can_reorder)
-        return self._wrap_tensor_infer_layout(value)
+        layout = gluon_ir.infer_reshape_layout(input.handle, dst_shape, can_reorder, self.is_rubin)
+        return ttgl.distributed_type(input.type.scalar, dst_shape, layout)
 
     def splat(self, value, shape, layout):
         if len(shape) == 0:
             return value
         ret_ty = ttgl.distributed_type(value.dtype, shape, layout)
-        handle = self.builder.create_splat(ret_ty.to_ir(self.builder), value.handle)
+        handle = tlir.splat(ret_ty.to_ir(self.options), value.handle)
         return ttgl.tensor(handle, ret_ty)
 
     def full(self, shape, value, dtype, layout):
@@ -295,12 +308,12 @@ class GluonSemantic(TritonSemantic[TensorTy]):
         _check(isinstance(layout, ttgl.DistributedLayout),
                lambda: f"expected 'layout' to be a DistributedLayout but got {layout}")
         ret_ty = ttgl.distributed_type(ty.element_ty, ty.shape, layout)
-        ret_ty_ir = ret_ty.to_ir(self.builder)
-        if assert_trivial and not self.builder.is_convert_layout_trivial(ret_ty_ir, value.handle):
+        ret_ty_ir = ret_ty.to_ir(self.options)
+        if assert_trivial and not gluon_ir.is_convert_layout_trivial(ret_ty_ir, value.handle):
             raise TypeError(f"layout conversion from {ty.layout} to {layout} is not trivial.\n"
                             f"The linear layouts are:\n{self.to_linear_layout(ty.layout, ty.shape)}\n"
                             f"{self.to_linear_layout(layout, ty.shape)}")
-        handle = self.builder.create_convert_layout(ret_ty_ir, value.handle)
+        handle = ttg.convert_layout(ret_ty_ir, value.handle)
         return ttgl.tensor(handle, ret_ty)
 
     def allocate_shared(self, element_ty, shape, layout, value):
@@ -310,16 +323,16 @@ class GluonSemantic(TritonSemantic[TensorTy]):
                lambda: f"expected 'layout' to be a SharedLayout but got {layout}")
         ty = ttgl.shared_memory_descriptor_type(element_ty, shape, layout, shape)
         if value is not None:
-            handle = self.builder.create_local_alloc(ty.to_ir(self.builder), value.handle)
+            handle = ttg.local_alloc(ty.to_ir(self.options), src=value.handle)
         else:
-            handle = self.builder.create_local_alloc(ty.to_ir(self.builder))
+            handle = ttg.local_alloc(ty.to_ir(self.options))
         return ttgl.shared_memory_descriptor(handle, element_ty, shape, layout, shape)
 
     def shared_load(self, mem_desc, layout):
         _check(isinstance(layout, ttgl.DistributedLayout),
                lambda: f"expected 'layout' to be a DistributedLayout but got {layout}")
         ret_ty = ttgl.distributed_type(mem_desc.dtype, mem_desc.shape, layout)
-        handle = self.builder.create_local_load(ret_ty.to_ir(self.builder), mem_desc.handle)
+        handle = ttg.local_load(ret_ty.to_ir(self.options), mem_desc.handle)
         return ttgl.tensor(handle, ret_ty)
 
     def shared_store(self, mem_desc, value):
@@ -328,7 +341,7 @@ class GluonSemantic(TritonSemantic[TensorTy]):
                lambda: f"source shape {value.shape} and destination shape {mem_desc.shape} must match")
         _check(value.dtype == mem_desc.dtype,
                lambda: f"source dtype {value.dtype} and destination dtype {mem_desc.dtype} must match")
-        self.builder.create_local_store(mem_desc.handle, value.handle)
+        ttg.local_store(value.handle, mem_desc.handle)
 
     def _check_int_indices_and_normalize_axis(self, mem_desc, indices, axis):
         _check(isinstance(indices, ttgl.tensor),
@@ -360,37 +373,37 @@ class GluonSemantic(TritonSemantic[TensorTy]):
         axis = self._check_int_indices_and_normalize_axis(mem_desc, indices, axis)
 
         ret_ty = ttgl.distributed_type(mem_desc.dtype, indices.shape, indices.type.layout)
-        handle = self.builder.create_local_gather(ret_ty.to_ir(self.builder), mem_desc.handle, indices.handle, axis)
+        handle = ttg.local_gather(ret_ty.to_ir(self.options), mem_desc.handle, indices.handle, axis)
         return ttgl.tensor(handle, ret_ty)
 
     def shared_scatter(self, mem_desc, values, indices, axis):
         axis = self._check_int_indices_and_normalize_axis(mem_desc, indices, axis)
         values, indices, _ = self._broadcast_shared_scatter_operands(mem_desc, values, indices)
 
-        self.builder.create_local_scatter(mem_desc.handle, values.handle, indices.handle, axis)
+        ttg.local_scatter(mem_desc.handle, values.handle, indices.handle, axis)
 
     def _get_shared_atomic_scatter_rmw_op(self, op, dtype):
         if op == "add":
             _check(dtype.is_int() or dtype.is_floating(), lambda: f"atomic_scatter_add does not support dtype {dtype}")
-            return ir.ATOMIC_OP.FADD if dtype.is_floating() else ir.ATOMIC_OP.ADD
+            return tt_enums.RMWOp.FADD if dtype.is_floating() else tt_enums.RMWOp.ADD
 
         if op in ("max", "min"):
             _check(dtype.is_int(), lambda: f"atomic_scatter_{op} does not support dtype {dtype}")
             if dtype.is_int_unsigned():
-                return ir.ATOMIC_OP.UMAX if op == "max" else ir.ATOMIC_OP.UMIN
-            return ir.ATOMIC_OP.MAX if op == "max" else ir.ATOMIC_OP.MIN
+                return tt_enums.RMWOp.UMAX if op == "max" else tt_enums.RMWOp.UMIN
+            return tt_enums.RMWOp.MAX if op == "max" else tt_enums.RMWOp.MIN
 
         if op in ("and", "or", "xor"):
             _check(dtype.is_int(), lambda: f"atomic_scatter_{op} does not support dtype {dtype}")
             return {
-                "and": ir.ATOMIC_OP.AND,
-                "or": ir.ATOMIC_OP.OR,
-                "xor": ir.ATOMIC_OP.XOR,
+                "and": tt_enums.RMWOp.AND,
+                "or": tt_enums.RMWOp.OR,
+                "xor": tt_enums.RMWOp.XOR,
             }[op]
 
         if op == "xchg":
             _check(dtype.is_int() or dtype.is_floating(), lambda: f"atomic_scatter_xchg does not support dtype {dtype}")
-            return ir.ATOMIC_OP.XCHG
+            return tt_enums.RMWOp.XCHG
 
         raise ValueError(f"unknown atomic scatter rmw op {op}")
 
@@ -400,8 +413,8 @@ class GluonSemantic(TritonSemantic[TensorTy]):
 
         mask_handle = mask.handle if mask is not None else None
         rmw_op = self._get_shared_atomic_scatter_rmw_op(op, values.dtype)
-        handle = self.builder.create_local_atomic_scatter_rmw(rmw_op, mem_desc.handle, values.handle, indices.handle,
-                                                              mask_handle, axis)
+        handle = ttg.local_atomic_scatter_rmw(rmw_op, mem_desc.handle, values.handle, indices.handle, axis,
+                                              mask=mask_handle)
         ret_ty = ttgl.distributed_type(mem_desc.dtype, values.shape, values.type.layout)
         return ttgl.tensor(handle, ret_ty)
 
@@ -429,10 +442,10 @@ class GluonSemantic(TritonSemantic[TensorTy]):
                 f"bank_conflicts NYI for subslices. Got shape {shared_ty.shape} and alloc_shape {shared_ty.alloc_shape}"
             )
 
-        reg_attr = distr_ty.layout._to_ir(self.builder)
-        shared_attr = shared_ty.layout._to_ir(self.builder)
-        return self.builder.get_shared_bank_conflicts(reg_attr, shared_attr, list(distr_ty.shape),
-                                                      distr_ty.element_ty.primitive_bitwidth)
+        reg_attr = distr_ty.layout._to_ir()
+        shared_attr = shared_ty.layout._to_ir()
+        return gluon_ir.get_shared_bank_conflicts(self.module, reg_attr, shared_attr, list(distr_ty.shape),
+                                                  distr_ty.element_ty.primitive_bitwidth)
 
     def to_linear_layout(self, layout, shape):
         from triton.experimental.gluon.language.nvidia.blackwell import (
@@ -447,10 +460,10 @@ class GluonSemantic(TritonSemantic[TensorTy]):
         if isinstance(layout, (AutoLayout, DistributedLinearLayout, SharedLinearLayout)):
             return ttgl.constexpr(layout)
 
-        return ttgl.constexpr(self.builder.to_linear_layout(layout._to_ir(self.builder), shape))
+        return ttgl.constexpr(gluon_ir.to_linear_layout(self.is_rubin, layout._to_ir(), shape))
 
     def shared_dealloc(self, mem_desc):
-        self.builder.create_local_dealloc(mem_desc.handle)
+        ttg.local_dealloc(mem_desc.handle)
 
     def set_auto_layout(self, value, layout):
         src_ty = value.type
@@ -458,7 +471,9 @@ class GluonSemantic(TritonSemantic[TensorTy]):
                lambda: f"set_auto_layout must set to a distributed layout but got {layout}")
         _check(isinstance(src_ty.layout, AutoLayout),
                lambda: f"set_auto_layout input must have auto layout but got {value.type.layout}")
-        handle = self.builder.create_set_auto_layout(layout._to_ir(self.builder), value.handle)
+        handle = gluon_ops.set_auto_layout(
+            RankedTensorType.get(value.handle.type.shape, value.handle.type.element_type, layout._to_ir()),
+            value.handle)
         res_ty = ttgl.distributed_type(src_ty.element_ty, src_ty.shape, layout)
         return self.tensor(handle, res_ty)
 
@@ -472,8 +487,7 @@ class GluonSemantic(TritonSemantic[TensorTy]):
         shape[dim] = length
         layout = mem_desc.layout
         ty = ttgl.shared_memory_descriptor_type(mem_desc.dtype, shape, layout, mem_desc.type.alloc_shape)
-        builder = self.builder
-        handle = builder.create_memdesc_subslice(ty.to_ir(builder), mem_desc.handle, offsets)
+        handle = ttg.memdesc_subslice(ty.to_ir(self.options), mem_desc.handle, offsets)
         return ttgl.shared_memory_descriptor(handle, **ty.__dict__)
 
     def memdesc_index(self, mem_desc, index):
@@ -483,8 +497,7 @@ class GluonSemantic(TritonSemantic[TensorTy]):
         index = self.to_tensor(index).handle
         layout = mem_desc.layout
         ty = ttgl.shared_memory_descriptor_type(mem_desc.dtype, shape, layout, shape)
-        builder = self.builder
-        handle = builder.create_memdesc_index(ty.to_ir(builder), mem_desc.handle, index)
+        handle = ttg.memdesc_index(ty.to_ir(self.options), mem_desc.handle, index)
         return ttgl.shared_memory_descriptor(handle, **ty.__dict__)
 
     def memdesc_trans(self, mem_desc, order):
@@ -498,8 +511,8 @@ class GluonSemantic(TritonSemantic[TensorTy]):
         new_alloc_shape = alloc_shape[:len(alloc_shape) - mem_desc.rank]
         new_alloc_shape += [alloc_shape[len(alloc_shape) - mem_desc.rank:][i] for i in order]
 
-        handle = self.builder.create_memdesc_trans(mem_desc.handle, order)
-        layout = self.builder.get_gluon_layout_from_memdesc(handle)
+        handle = ttg.memdesc_trans(mem_desc.handle, order)
+        layout = gluon_ir.get_gluon_layout_from_memdesc(self.is_rubin, handle)
         return ttgl.shared_memory_descriptor(handle, element_ty=mem_desc.dtype, shape=shape,
                                              alloc_shape=new_alloc_shape, layout=layout)
 
@@ -511,11 +524,12 @@ class GluonSemantic(TritonSemantic[TensorTy]):
                      f"{mem_desc.shape} -> {shape}"),
         )
 
-        handle = self.builder.create_memdesc_reshape(mem_desc.handle, shape)
-        layout = self.builder.get_gluon_layout_from_memdesc(handle)
+        layout = gluon_ir.infer_reshape_layout(mem_desc.handle, shape, False, self.is_rubin)
         alloc_shape = mem_desc.type.alloc_shape
         prefix_len = len(alloc_shape) - mem_desc.rank
         new_alloc_shape = alloc_shape[:prefix_len] + list(shape)
+        result = ir.memdesc(mem_desc.dtype.to_ir(self.options), shape, layout._to_ir(), new_alloc_shape)
+        handle = ttg.memdesc_reshape(result, mem_desc.handle)
 
         return ttgl.shared_memory_descriptor(
             handle,
@@ -531,7 +545,7 @@ class GluonSemantic(TritonSemantic[TensorTy]):
         _check(isinstance(layout, ttgl.SharedLayout),
                lambda: f"expected 'layout' to be a SharedLayout but got {layout}")
         ty = ttgl.shared_memory_descriptor_type(dtype, shape, layout, shape)
-        handle = self.builder.create_memdesc_reinterpret(ty.to_ir(self.builder), mem_desc.handle)
+        handle = ttg.memdesc_reinterpret(ty.to_ir(self.options), mem_desc.handle)
         return ttgl.shared_memory_descriptor(handle, **ty.__dict__)
 
     def wrap_tensor(self, x, scalar_ty, ret_shape, layout):
@@ -563,12 +577,12 @@ class GluonSemantic(TritonSemantic[TensorTy]):
         for t in inputs:
             assert t.type.shape == shape, "all scan inputs must have the same shape"
 
-        scan_op = self.builder.create_scan([t.handle for t in inputs], axis, reverse)
+        scan_op = tlir.scan([t.handle for t in inputs], axis, reverse)
         region_builder_fn(scan_op)
         assert scan_op.verify()
 
         return tuple(
-            self._wrap_handle_infer_layout(scan_op.get_result(i), inputs[i].type.scalar, shape)
+            self._wrap_handle_infer_layout(scan_op.results[i], inputs[i].type.scalar, shape)
             for i in range(len(inputs)))
 
     def reduction(self, inputs: Sequence[TensorTy], axis: int, region_builder_fn) -> Tuple[TensorTy, ...]:
@@ -583,12 +597,12 @@ class GluonSemantic(TritonSemantic[TensorTy]):
         ret_shape = [s for i, s in enumerate(shape) if i != axis]
         assert all(t.type.shape == shape for t in inputs), "all reduction inputs must have the same shape"
 
-        reduce_op = self.builder.create_reduce([t.handle for t in inputs], axis)
+        reduce_op = tlir.reduce([t.handle for t in inputs], axis)
         region_builder_fn(reduce_op)
         assert reduce_op.verify()
 
         return tuple(
-            self._wrap_handle_infer_layout(reduce_op.get_result(i), inputs[i].type.scalar, ret_shape)
+            self._wrap_handle_infer_layout(reduce_op.results[i], inputs[i].type.scalar, ret_shape)
             for i in range(len(inputs)))
 
     def histogram(self, input: TensorTy, num_bins: int, mask: TensorTy, layout) -> TensorTy:
@@ -599,16 +613,15 @@ class GluonSemantic(TritonSemantic[TensorTy]):
             mask, input = self.broadcast_impl_value(mask, input)
             _check(mask.type.scalar.is_bool(), lambda: "Mask must have boolean scalar type")
             mask = mask.handle
-        layout_attr = layout._to_ir(self.builder)
-        handle = self.builder.create_histogram(input.handle, num_bins, mask, layout_attr)
-        return self.wrap_tensor(handle, ttgl.int32, [num_bins], layout)
+        ret_ty = ttgl.distributed_type(ttgl.int32, [num_bins], layout)
+        return self.tensor(tt.histogram(ret_ty.to_ir(self.options), input.handle, mask=mask), ret_ty)
 
     def cat(self, lhs: TensorTy, rhs: TensorTy, can_reorder: bool, layout) -> TensorTy:
         _check(layout is not None, lambda: "cat requires a destination layout")
         _check(can_reorder, lambda: "current implementation of `cat` always may reorder elements")
         _check(len(lhs.shape) == 1, lambda: "cat requires a rank-1 input")
         ret_type = ttgl.distributed_type(lhs.type.scalar, [lhs.shape[0] + rhs.shape[0]], layout)
-        return self.tensor(self.builder.create_cat(lhs.handle, rhs.handle, ret_type.to_ir(self.builder)), ret_type)
+        return self.tensor(tt.cat(ret_type.to_ir(self.options), lhs.handle, rhs.handle), ret_type)
 
     def gather(self, src: TensorTy, index: TensorTy, axis: int) -> TensorTy:
         _check(isinstance(src.type, ttgl.distributed_type), lambda: f"expected distributed_type but got: {src.type!r}")
@@ -629,13 +642,15 @@ class GluonSemantic(TritonSemantic[TensorTy]):
                 index.type.shape[d] == src.type.shape[d],
                 lambda: f"index dim {axis} must match the corresponding source dim",
             )
-        gather = self.builder.create_gather(src.handle, index.handle, axis)
+        gather = tt.gather(src.handle, index.handle, axis)
         return self.wrap_tensor(gather, src.type.scalar, index.type.shape, index.type.layout)
 
     def fp4_to_fp(self, src: TensorTy, elem_type, axis) -> TensorTy:
-        result = self.builder.create_fp4_to_fp(src.handle, elem_type.to_ir(self.builder), axis)
+        layout = gluon_ir.infer_fp4_layout(src.handle, elem_type.to_ir(self.options), axis)
         shape = list(src.type.shape)
         shape[axis] *= 2
+        ty = ttgl.distributed_type(elem_type, shape, layout)
+        result = ttg.fp4_to_fp(ty.to_ir(self.options), src.handle, axis)
         return self._wrap_handle_infer_layout(result, elem_type, shape)
 
     def warp_specialize(self, functions_and_args, worker_num_warps: Sequence[int], worker_num_regs: Sequence[int],
@@ -658,51 +673,46 @@ class GluonSemantic(TritonSemantic[TensorTy]):
                 worker_num_regs
             ), f"warp specialize got {num_partitions} partitions but {len(worker_num_regs)} register counts"
 
-        builder = self.builder
-        insert_pt = builder.get_insertion_point()
-
         # Emit the default partition to get the result types.
-        default_block = builder.new_block()
-        builder.set_insertion_point_to_start(default_block)
-        default_result = generator.call_JitFunction(default_partition, default_args, kwargs={})
-        mlir_results = flatten_values_to_ir([default_result])
-        builder.create_warp_yield(mlir_results)
-        result_types = [r.get_type() for r in mlir_results]
+        scratch = Module.create()
+        default_block = scratch.body
+        with InsertionPoint(default_block):
+            default_result = generator.call_JitFunction(default_partition, default_args, kwargs={})
+            mlir_results = flatten_values_to_ir([default_result])
+            ttg.warp_yield(mlir_results)
+        result_types = [r.type for r in mlir_results]
 
         # Create the warp specialize op.
         worker_args = [flatten_values_to_ir(args) for _, args in workers]
         mlir_args = sum(worker_args, [])
-        builder.restore_insertion_point(insert_pt)
-        ws_op = builder.create_warp_specialize(result_types, worker_num_warps)
-        ws_op.get_default_region().push_back(default_block)
-
-        if worker_num_regs is not None:
-            ws_op.set_requested_registers(worker_num_regs)
+        ws_op = tlir.defining_op(
+            ttg.warp_specialize(result_types, worker_num_warps, requested_registers=worker_num_regs))
+        default_block.append_to(ws_op.regions[0])
 
         # Emit the partition regions.
-        builder.create_block_with_parent(ws_op.get_partition_op_holder(), [])
-        partitions_op = builder.create_warp_specialize_partitions(mlir_args, num_partitions)
-        arg_types = [arg.get_type() for arg in mlir_args]
+        with InsertionPoint(ws_op.regions[1].blocks.append()):
+            partitions_op = ttg.warp_specialize_partitions(mlir_args, num_partitions)
+        arg_types = [arg.type for arg in mlir_args]
         arg_it = 0
         for i, (func, args) in enumerate(workers):
             caller_context = GluonCallerContext(num_warps=worker_num_warps[i])
-            block = builder.create_block_with_parent(partitions_op.get_region(i), arg_types)
-            mlir_args = worker_args[i]
-            block_args = [block.get_argument(arg_it + j) for j in range(len(mlir_args))]
-            block_args = unflatten_ir_values(block_args, [arg.type for arg in args])
-            generator.call_JitFunction(func, block_args, kwargs={}, caller_context=caller_context)
-            builder.create_warp_return()
+            block = partitions_op.regions[i].blocks.append(*arg_types)
+            with InsertionPoint(block):
+                mlir_args = worker_args[i]
+                block_args = [block.arguments[arg_it + j] for j in range(len(mlir_args))]
+                block_args = unflatten_ir_values(block_args, [arg.type for arg in args])
+                generator.call_JitFunction(func, block_args, kwargs={}, caller_context=caller_context)
+                ttg.warp_return()
             arg_it += len(mlir_args)
 
-        builder.set_insertion_point_after(ws_op.get_operation())
-        mlir_results = [ws_op.get_result(i) for i in range(len(result_types))]
+        mlir_results = [ws_op.results[i] for i in range(len(result_types))]
         return next(unflatten_ir_values(mlir_results, [default_result.type]))
 
     def num_ctas(self):
-        return ttgl.constexpr(self.builder.options.num_ctas)
+        return ttgl.constexpr(self.options.num_ctas)
 
     def num_warps(self, generator):
         if generator.caller_context is not None:
             assert isinstance(generator.caller_context, GluonCallerContext)
             return ttgl.constexpr(generator.caller_context.num_warps)
-        return ttgl.constexpr(self.builder.options.num_warps)
+        return ttgl.constexpr(self.options.num_warps)

@@ -3,7 +3,7 @@ import pytest
 import torch
 import triton
 from triton.compiler import IRSource, make_backend
-from triton._C.libtriton import ir
+from triton._C.mlir import ir
 from triton.experimental import gluon
 from triton.experimental.gluon import language as ttgl
 
@@ -44,7 +44,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
 """
     temp_file = tmp_path / "test_mlir_attribute_parsing0.ttgir"
     temp_file.write_text(sample_ttgir)
-    context = ir.context()
+    context = ir.Context()
     src = IRSource(str(temp_file), context, backend)
 
     # check name and type signature
@@ -89,7 +89,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     """
     temp_file = tmp_path / "test_mlir_attribute_parsing1.ttgir"
     temp_file.write_text(sample_ttgir_vector_add)
-    context = ir.context()
+    context = ir.Context()
     src = IRSource(str(temp_file), context, backend)
 
     # now test compilation

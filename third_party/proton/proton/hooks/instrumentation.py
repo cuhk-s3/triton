@@ -5,7 +5,7 @@ from triton._C.libtriton import ir as triton_ir
 from triton._C.libtriton import proton as triton_proton
 from triton._C.libtriton import amd as triton_amd
 from triton._C.libtriton import nvidia as triton_nvidia
-from triton._C.mlir.ir import Context
+from triton._C.mlir.ir import Context, Module
 from triton._C.libproton import proton as libproton
 from triton.backends.compiler import load_dialects
 from triton.compiler import LazyDict
@@ -224,8 +224,7 @@ class InstrumentationHook(Hook):
             context = Context()
             backend = triton_nvidia if _get_backend_name() == "nvidia" else triton_amd
             load_dialects(context, triton_ir, backend, triton_proton)
-            module = triton_ir.parse_mlir_module(ir_path, context)
-            module.context = context
+            module = Module.parseFile(str(ir_path), context)
 
             scope_id_names = triton_proton.get_scope_id_names(module)
             scope_id_parents = triton_proton.get_scope_id_parents(module)

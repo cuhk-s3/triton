@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import List, Optional
-from triton.language.core import _unwrap_if_constexpr
 
+from triton._C.mlir.ir import Attribute
+from triton.experimental.gluon.language import _ir as ir
 from triton.experimental.gluon.language._layouts import DistributedLayout
+from triton.language.core import _unwrap_if_constexpr
 
 __all__ = [
     "AMDMFMALayout",
@@ -59,16 +61,14 @@ class AMDMFMALayout(DistributedLayout):
 
         self.verify()
 
-    def _to_ir(self, builder):
-        return builder.get_amd_mfma_layout(
-            self.version,
-            self.warps_per_cta,
-            self.instr_shape,
-            self.transposed,
-            self.cga_layout,
-            self.tiles_per_warp,
-            self.element_bitwidth,
-        )
+    def _to_ir(self):
+        return Attribute.parse(self._assembly())
+
+    def _assembly(self):
+        # Nested encodings need explicit defaults omitted by the MLIR printer.
+        return ir.encoding_text("amd_mfma", version=self.version, warpsPerCTA=self.warps_per_cta,
+                                instrShape=self.instr_shape, isTransposed=self.transposed, CGALayout=self.cga_layout
+                                or None, tilesPerWarp=self.tiles_per_warp, elementBitWidth=self.element_bitwidth)
 
     def mangle(self) -> str:
 
@@ -148,16 +148,14 @@ class AMDWMMALayout(DistributedLayout):
         super().__setattr__("rank", rank)
         self.verify()
 
-    def _to_ir(self, builder):
-        return builder.get_amd_wmma_layout(
-            self.version,
-            self.transposed,
-            self.warp_bases,
-            self.reg_bases,
-            self.cga_layout,
-            self.instr_shape,
-            self.rank,
-        )
+    def _to_ir(self):
+        return Attribute.parse(self._assembly())
+
+    def _assembly(self):
+        # Nested encodings need explicit defaults omitted by the MLIR printer.
+        return ir.encoding_text("amd_wmma", rank=self.rank, version=self.version, isTranspose=self.transposed,
+                                ctaLayout="{" + ir._fields(register=self.reg_bases, warp=self.warp_bases) + "}",
+                                CGALayout=self.cga_layout or None, instrShape=self.instr_shape)
 
     def mangle(self) -> str:
 

@@ -1,6 +1,7 @@
-from . import core
 from functools import wraps
 from typing import List
+
+from . import core
 
 T = core.TypeVar('T')
 
@@ -88,7 +89,7 @@ def umulhi(x, y, _semantic=None):
     x = core._unwrap_if_constexpr(x)
     y = core._unwrap_if_constexpr(y)
     x, y = core.binary_op_type_legalization(x, y, _semantic)
-    return core.tensor(_semantic.builder.create_umulhi(x.handle, y.handle), x.type)
+    return core.tensor(_semantic.tt.mulhiui(x.handle, y.handle), x.type)
 
 
 @core._tensor_member_fn
@@ -97,7 +98,7 @@ def umulhi(x, y, _semantic=None):
 @_add_math_1arg_docstr("exponential")
 def exp(x, _semantic=None):
     x = _semantic.to_tensor(x)
-    return core.tensor(_semantic.builder.create_exp(x.handle), x.type)
+    return core.tensor(_semantic.math.exp(x.handle), x.type)
 
 
 @core._tensor_member_fn
@@ -106,7 +107,7 @@ def exp(x, _semantic=None):
 @_add_math_1arg_docstr("exponential (base 2)")
 def exp2(x, _semantic=None):
     x = _semantic.to_tensor(x)
-    return core.tensor(_semantic.builder.create_exp2(x.handle), x.type)
+    return core.tensor(_semantic.math.exp2(x.handle), x.type)
 
 
 @core._tensor_member_fn
@@ -115,7 +116,7 @@ def exp2(x, _semantic=None):
 @_add_math_1arg_docstr("natural logarithm")
 def log(x, _semantic=None):
     x = _semantic.to_tensor(x)
-    return core.tensor(_semantic.builder.create_log(x.handle), x.type)
+    return core.tensor(_semantic.math.log(x.handle), x.type)
 
 
 @core._tensor_member_fn
@@ -124,7 +125,7 @@ def log(x, _semantic=None):
 @_add_math_1arg_docstr("logarithm (base 2)")
 def log2(x, _semantic=None):
     x = _semantic.to_tensor(x)
-    return core.tensor(_semantic.builder.create_log2(x.handle), x.type)
+    return core.tensor(_semantic.math.log2(x.handle), x.type)
 
 
 @core._tensor_member_fn
@@ -133,7 +134,7 @@ def log2(x, _semantic=None):
 @_add_math_1arg_docstr("cosine")
 def cos(x, _semantic=None):
     x = _semantic.to_tensor(x)
-    return core.tensor(_semantic.builder.create_cos(x.handle), x.type)
+    return core.tensor(_semantic.math.cos(x.handle), x.type)
 
 
 @core._tensor_member_fn
@@ -142,7 +143,7 @@ def cos(x, _semantic=None):
 @_add_math_1arg_docstr("sine")
 def sin(x, _semantic=None):
     x = _semantic.to_tensor(x)
-    return core.tensor(_semantic.builder.create_sin(x.handle), x.type)
+    return core.tensor(_semantic.math.sin(x.handle), x.type)
 
 
 @core._tensor_member_fn
@@ -151,7 +152,7 @@ def sin(x, _semantic=None):
 @_add_math_1arg_docstr("fast square root")
 def sqrt(x, _semantic=None):
     x = _semantic.to_tensor(x)
-    return core.tensor(_semantic.builder.create_sqrt(x.handle), x.type)
+    return core.tensor(_semantic.math.sqrt(x.handle), x.type)
 
 
 @core._tensor_member_fn
@@ -160,7 +161,7 @@ def sqrt(x, _semantic=None):
 @_add_math_1arg_docstr("precise square root (rounding to nearest wrt the IEEE standard)")
 def sqrt_rn(x, _semantic=None):
     x = _semantic.to_tensor(x)
-    return core.tensor(_semantic.builder.create_precise_sqrt(x.handle), x.type)
+    return core.tensor(_semantic.tt.precise_sqrt(x.handle), x.type)
 
 
 @core._tensor_member_fn
@@ -169,7 +170,7 @@ def sqrt_rn(x, _semantic=None):
 @_add_math_1arg_docstr("inverse square root")
 def rsqrt(x, _semantic=None):
     x = _semantic.to_tensor(x)
-    return core.tensor(_semantic.builder.create_rsqrt(x.handle), x.type)
+    return core.tensor(_semantic.math.rsqrt(x.handle), x.type)
 
 
 @core._tensor_member_fn
@@ -180,11 +181,11 @@ def abs(x, _semantic=None):
     dtype = x.dtype
     if dtype.is_fp8e4b15():
         mask = core.full(x.shape, 0x7F, core.int8, _semantic=_semantic)
-        return core.tensor(_semantic.builder.create_and(x.handle, mask.handle), x.type)
+        return core.tensor(_semantic.arith.andi(x.handle, mask.handle), x.type)
     elif dtype.is_floating():
-        return core.tensor(_semantic.builder.create_fabs(x.handle), x.type)
+        return core.tensor(_semantic.math.absf(x.handle), x.type)
     elif dtype.is_int_signed():
-        return core.tensor(_semantic.builder.create_iabs(x.handle), x.type)
+        return core.tensor(_semantic.math.absi(x.handle), x.type)
     elif dtype.is_int_unsigned():
         return x  # no-op
     else:
@@ -221,7 +222,7 @@ def div_rn(x, y, _semantic=None):
     x = core._unwrap_if_constexpr(x)
     y = core._unwrap_if_constexpr(y)
     x, y = core.binary_op_type_legalization(x, y, _semantic)
-    return core.tensor(_semantic.builder.create_precise_divf(x.handle, y.handle), x.type)
+    return core.tensor(_semantic.tt.precise_divf(x.handle, y.handle), x.type)
 
 
 @core._tensor_member_fn
@@ -230,7 +231,7 @@ def div_rn(x, y, _semantic=None):
 @_add_math_1arg_docstr("error function")
 def erf(x, _semantic=None):
     x = _semantic.to_tensor(x)
-    return core.tensor(_semantic.builder.create_erf(x.handle), x.type)
+    return core.tensor(_semantic.math.erf(x.handle), x.type)
 
 
 @core._tensor_member_fn
@@ -239,7 +240,7 @@ def erf(x, _semantic=None):
 @_add_math_1arg_docstr("floor")
 def floor(x, _semantic=None):
     x = _semantic.to_tensor(x)
-    return core.tensor(_semantic.builder.create_floor(x.handle), x.type)
+    return core.tensor(_semantic.math.floor(x.handle), x.type)
 
 
 @core._tensor_member_fn
@@ -248,7 +249,7 @@ def floor(x, _semantic=None):
 @_add_math_1arg_docstr("ceil")
 def ceil(x, _semantic=None):
     x = _semantic.to_tensor(x)
-    return core.tensor(_semantic.builder.create_ceil(x.handle), x.type)
+    return core.tensor(_semantic.math.ceil(x.handle), x.type)
 
 
 @core.builtin
@@ -258,4 +259,4 @@ def fma(x, y, z, _semantic=None):
     y = core._unwrap_if_constexpr(y)
     z = core._unwrap_if_constexpr(z)
     x, y, z = _semantic.ternary_op_type_checking_impl(x, y, z)
-    return core.tensor(_semantic.builder.create_fma(x.handle, y.handle, z.handle), x.type)
+    return core.tensor(_semantic.math.fma(x.handle, y.handle, z.handle), x.type)

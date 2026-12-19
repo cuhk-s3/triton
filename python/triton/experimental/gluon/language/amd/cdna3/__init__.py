@@ -1,13 +1,18 @@
 from __future__ import annotations
+
 from typing import TYPE_CHECKING
 
 from triton import knobs
+from triton._C.mlir.ir import StringAttr
+from triton._C.mlir.dialects import amdg_ops as amdg
+from triton._C.mlir.dialects import tt_enums
 from triton.experimental.gluon.language import _core as ttgl
-from triton._C.libtriton import ir
-from ..._core import builtin, int8, uint8, _unwrap_if_constexpr
+from triton.experimental.gluon.language import _ir as ir
+
+from ..._core import _unwrap_if_constexpr, builtin, int8, uint8
+from ..._semantic import _check
 from .._layouts import AMDMFMALayout
 from .._ops import _scaled_upcast, get_scaled_upcast_fp4_scale_layout
-from ..._semantic import _check
 
 if TYPE_CHECKING:
     from ..._semantic import GluonSemantic
@@ -19,9 +24,9 @@ __all__ = [
 ]
 
 _atomic_op_str_to_op = {
-    "smax": ir.ATOMIC_OP.MAX, "smin": ir.ATOMIC_OP.MIN, "umax": ir.ATOMIC_OP.UMAX, "umin": ir.ATOMIC_OP.UMIN, "fadd":
-    ir.ATOMIC_OP.FADD, "iadd": ir.ATOMIC_OP.ADD, "and": ir.ATOMIC_OP.AND, "or": ir.ATOMIC_OP.OR, "xor":
-    ir.ATOMIC_OP.XOR, "xchg": ir.ATOMIC_OP.XCHG
+    "smax": tt_enums.RMWOp.MAX, "smin": tt_enums.RMWOp.MIN, "umax": tt_enums.RMWOp.UMAX, "umin": tt_enums.RMWOp.UMIN,
+    "fadd": tt_enums.RMWOp.FADD, "iadd": tt_enums.RMWOp.ADD, "and": tt_enums.RMWOp.AND, "or": tt_enums.RMWOp.OR, "xor":
+    tt_enums.RMWOp.XOR, "xchg": tt_enums.RMWOp.XCHG
 }
 
 
@@ -84,7 +89,7 @@ def _buffer_atomic_rmw_impl(op, ptr, offsets, value, arch, mask, sem, scope, _se
         mask = _semantic.to_tensor(mask)
         mask = _semantic.cast(mask, ttgl.int1)
         _, mask = _semantic.broadcast_impl_value(offsets, mask)
-    mask = mask.handle if mask is not None else ir.value()
+    mask = mask.handle if mask is not None else None
 
     value = _unwrap_if_constexpr(value)
     value = _semantic.to_tensor(value)
@@ -93,7 +98,7 @@ def _buffer_atomic_rmw_impl(op, ptr, offsets, value, arch, mask, sem, scope, _se
     sem = _semantic._str_to_sem(sem)
     scope = _semantic._str_to_scope(scope)
     return _semantic.tensor(
-        _semantic.builder.create_buffer_atomic_rmw(op, ptr.handle, offsets.handle, value.handle, sem, scope, mask),
+        amdg.buffer_atomic_rmw(value.handle.type, op, ptr.handle, offsets.handle, value.handle, sem, scope, mask=mask),
         value.type)
 
 
@@ -123,14 +128,14 @@ def buffer_load(ptr, offsets, mask=None, other=None, cache=None, _semantic=None)
         other = _semantic.cast(other, ptr.dtype.element_ty)
         offsets, other = _semantic.broadcast_impl_value(offsets, other)
 
-    other = other.handle if other is not None else ir.value()
-    mask = mask.handle if mask is not None else ir.value()
+    other = other.handle if other is not None else None
+    mask = mask.handle if mask is not None else None
     cache = _unwrap_if_constexpr(cache)
-    cache_modifier = _semantic._str_to_load_cache_modifier(cache) if cache is not None else ir.CACHE_MODIFIER.NONE
+    cache_modifier = _semantic._str_to_load_cache_modifier(cache) if cache is not None else tt_enums.CacheModifier.NONE
 
     ret_ty = offsets.type.with_element_ty(ptr.type.scalar.element_ty)
-    builder = _semantic.builder
-    handle = builder.create_buffer_load(ret_ty.to_ir(builder), ptr.handle, offsets.handle, mask, other, cache_modifier)
+    handle = amdg.buffer_load(ret_ty.to_ir(_semantic.options), ptr.handle, offsets.handle, mask=mask, other=other,
+                              cache_policy=ir.cache_policy(cache_modifier))
     return ttgl.tensor(handle, ret_ty)
 
 
@@ -158,11 +163,12 @@ def buffer_store(stored_value, ptr, offsets, mask=None, cache=None, _semantic: G
     if offsets_shape != offsets.shape:
         raise ValueError(f"Expected `offsets` argument to have shape {offsets.shape} but got {offsets_shape}")
 
-    mask = mask.handle if mask is not None else ir.value()
+    mask = mask.handle if mask is not None else None
     cache = _unwrap_if_constexpr(cache)
-    cache_modifier = _semantic._str_to_store_cache_modifier(cache) if cache is not None else ir.CACHE_MODIFIER.NONE
+    cache_modifier = _semantic._str_to_store_cache_modifier(cache) if cache is not None else tt_enums.CacheModifier.NONE
 
-    _semantic.builder.create_buffer_store(stored_value.handle, ptr.handle, offsets.handle, mask, cache_modifier)
+    amdg.buffer_store(stored_value.handle, ptr.handle, offsets.handle, mask=mask,
+                      cache_policy=ir.cache_policy(cache_modifier))
 
 
 # Attribute that carries `cd_regclass` on the dot op; read by the MFMA lowering.
@@ -182,7 +188,7 @@ def _check_cd_regclass(cd_regclass, acc):
 def _set_cd_regclass(handle, cd_regclass, semantic):
     """Record a checked `cd_regclass` on the dot op that defines `handle`."""
     if cd_regclass is not None:
-        handle.set_attr(_CD_REGCLASS_ATTR, semantic.builder.get_string_attr(cd_regclass))
+        handle.owner.attributes[_CD_REGCLASS_ATTR] = StringAttr.get(cd_regclass)
 
 
 @builtin

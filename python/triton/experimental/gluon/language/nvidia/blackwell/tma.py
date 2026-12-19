@@ -1,6 +1,10 @@
 import triton.experimental.gluon.language._core as ttgl
+from triton._C.libtriton import gluon_ir
+from triton._C.mlir.dialects import ttng_ops as ttng
 from triton.experimental.gluon.language._core import builtin
 from triton.experimental.gluon.language.nvidia.hopper.tma import (
+    _emit_alignment_check,
+    _tma_cache_policy,
     async_atomic_add,
     async_atomic_and,
     async_atomic_max,
@@ -12,12 +16,10 @@ from triton.experimental.gluon.language.nvidia.hopper.tma import (
     async_load,
     async_load_im2col,
     async_store,
+    make_tensor_descriptor,
     store_wait,
     tensor_descriptor,
     tensor_descriptor_type,
-    make_tensor_descriptor,
-    _emit_alignment_check,
-    _tma_cache_policy,
 )
 
 __all__ = [
@@ -59,15 +61,16 @@ def async_gather(tensor_desc, x_offsets, y_offset, barrier, result, pred=True, m
             eviction policy. None leaves the policy unspecified. Cache policies
             are performance hints and do not affect synchronization.
     """
-    if _semantic.builder.options.enable_iisan:
+    if _semantic.options.enable_iisan:
         _emit_alignment_check(tensor_desc, (y_offset, ), "async_gather", "y_offset", _semantic=_semantic)
 
     pred = _semantic.to_tensor(pred)
     y_offset = _semantic.to_tensor(y_offset)
     multicast = ttgl._unwrap_if_constexpr(multicast)
-    cache_policy = _tma_cache_policy(cache_policy, _semantic.builder)
-    _semantic.builder.create_async_tma_gather(tensor_desc.handle, x_offsets.handle, y_offset.handle, barrier.handle,
-                                              result.handle, pred.handle, multicast, cache_policy)
+    cache_policy = _tma_cache_policy(cache_policy)
+    ttng.async_tma_gather(tensor_desc.handle, x_offsets.handle, y_offset.handle, barrier.handle, result.handle,
+                          pred.handle, multicast=multicast and gluon_ir.has_cga_broadcast(result.handle.type),
+                          cache_policy=cache_policy)
 
 
 def _emit_scatter_nonnegative_check(x_offsets, y_offset, _semantic=None):
@@ -95,11 +98,10 @@ def async_scatter(tensor_desc, x_offsets, y_offset, src, cache_policy=None, _sem
             eviction policy. None leaves the policy unspecified. Cache policies
             are performance hints and do not affect synchronization.
     """
-    if _semantic.builder.options.enable_iisan:
+    if _semantic.options.enable_iisan:
         _emit_alignment_check(tensor_desc, (y_offset, ), "async_scatter", "y_offset", _semantic=_semantic)
         _emit_scatter_nonnegative_check(x_offsets, y_offset, _semantic=_semantic)
 
     y_offset = _semantic.to_tensor(y_offset)
-    cache_policy = _tma_cache_policy(cache_policy, _semantic.builder)
-    _semantic.builder.create_async_tma_scatter(tensor_desc.handle, x_offsets.handle, y_offset.handle, src.handle,
-                                               cache_policy)
+    cache_policy = _tma_cache_policy(cache_policy)
+    ttng.async_tma_scatter(tensor_desc.handle, x_offsets.handle, y_offset.handle, src.handle, cache_policy=cache_policy)

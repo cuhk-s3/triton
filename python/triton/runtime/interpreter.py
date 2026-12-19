@@ -1,4 +1,6 @@
 from __future__ import annotations
+from triton._C.mlir.dialects import tt_enums
+from triton._C.mlir.dialects.arith import CmpFPredicate, CmpIPredicate
 import ast
 import textwrap
 import inspect
@@ -19,7 +21,7 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 from .errors import InterpreterError
 from functools import partial
 from .._C.libtriton import interpreter as _interpreter  # type: ignore
-from .._C.libtriton import ir as _ir  # type: ignore
+
 from .._utils import _tuple_create
 
 T = TypeVar("T")
@@ -222,7 +224,7 @@ def _convert_float(input, input_dtype, output_dtype, rounding_mode):
     if input_dtype.primitive_bitwidth > output_dtype.primitive_bitwidth:  # Downcast
         significand_output = (significand >> (input_dtype.fp_mantissa_width - output_dtype.fp_mantissa_width)) & (
             (1 << output_dtype.fp_mantissa_width) - 1)
-        if rounding_mode == _ir.ROUNDING_MODE.RTNE:  # Round to nearst even
+        if rounding_mode == tt_enums.RoundingMode.RTNE:  # Round to nearst even
             # find the cut-off bit
             cut_off = significand & (1 << (input_dtype.fp_mantissa_width - output_dtype.fp_mantissa_width - 1))
             significand_output = significand_output + (cut_off > 0)
@@ -311,7 +313,7 @@ def _mxfp_value_handle_to_float32(value_handle):
             value_handle.data,
             value_handle.dtype,
             tl.float16,
-            _ir.ROUNDING_MODE.RTNE,
+            tt_enums.RoundingMode.RTNE,
         ).view(np.float16).astype(np.float32)
 
     # Handle inf/nan for e5m2/e4m3
@@ -341,7 +343,7 @@ def _unpack_e2m1(data, axis):
 
 
 def _prepare_dot_scaled_operand(value_handle, scale_handle, format_enum, k_pack, compute_type, is_rhs):
-    if format_enum == _ir.ScaleDotElemTypeTY.E2M1:
+    if format_enum == tt_enums.ScaleDotElemType.E2M1:
         if is_rhs:
             unpack_axis = -2 if k_pack else -1
         else:
@@ -373,28 +375,28 @@ class ExtraFunctions:
 
     @staticmethod
     def _convert_custom_types(input, dst_ty, fp_downcast_rounding, _semantic):
-        return tl.tensor(_semantic.builder.create_fp_to_fp(input.handle, dst_ty, fp_downcast_rounding), dst_ty)
+        return tl.tensor(_semantic.tt.fp_to_fp(dst_ty, input.handle, rounding=fp_downcast_rounding), dst_ty)
 
 
 class InterpreterBuilder:
     ir_sem_to_interpreter_sem = {
-        _ir.MEM_SEMANTIC.ACQUIRE: _interpreter.MEM_SEMANTIC.ACQUIRE,
-        _ir.MEM_SEMANTIC.RELEASE: _interpreter.MEM_SEMANTIC.RELEASE,
-        _ir.MEM_SEMANTIC.RELAXED: _interpreter.MEM_SEMANTIC.RELAXED,
-        _ir.MEM_SEMANTIC.ACQUIRE_RELEASE: _interpreter.MEM_SEMANTIC.ACQUIRE_RELEASE,
+        tt_enums.MemSemantic.ACQUIRE: _interpreter.MEM_SEMANTIC.ACQUIRE,
+        tt_enums.MemSemantic.RELEASE: _interpreter.MEM_SEMANTIC.RELEASE,
+        tt_enums.MemSemantic.RELAXED: _interpreter.MEM_SEMANTIC.RELAXED,
+        tt_enums.MemSemantic.ACQUIRE_RELEASE: _interpreter.MEM_SEMANTIC.ACQUIRE_RELEASE,
     }
 
     ir_rmw_op_to_interpreter_rmw_op = {
-        _ir.ATOMIC_OP.ADD: _interpreter.RMW_OP.ADD,
-        _ir.ATOMIC_OP.FADD: _interpreter.RMW_OP.FADD,
-        _ir.ATOMIC_OP.MIN: _interpreter.RMW_OP.MIN,
-        _ir.ATOMIC_OP.UMIN: _interpreter.RMW_OP.UMIN,
-        _ir.ATOMIC_OP.MAX: _interpreter.RMW_OP.MAX,
-        _ir.ATOMIC_OP.UMAX: _interpreter.RMW_OP.UMAX,
-        _ir.ATOMIC_OP.AND: _interpreter.RMW_OP.AND,
-        _ir.ATOMIC_OP.OR: _interpreter.RMW_OP.OR,
-        _ir.ATOMIC_OP.XOR: _interpreter.RMW_OP.XOR,
-        _ir.ATOMIC_OP.XCHG: _interpreter.RMW_OP.XCHG,
+        tt_enums.RMWOp.ADD: _interpreter.RMW_OP.ADD,
+        tt_enums.RMWOp.FADD: _interpreter.RMW_OP.FADD,
+        tt_enums.RMWOp.MIN: _interpreter.RMW_OP.MIN,
+        tt_enums.RMWOp.UMIN: _interpreter.RMW_OP.UMIN,
+        tt_enums.RMWOp.MAX: _interpreter.RMW_OP.MAX,
+        tt_enums.RMWOp.UMAX: _interpreter.RMW_OP.UMAX,
+        tt_enums.RMWOp.AND: _interpreter.RMW_OP.AND,
+        tt_enums.RMWOp.OR: _interpreter.RMW_OP.OR,
+        tt_enums.RMWOp.XOR: _interpreter.RMW_OP.XOR,
+        tt_enums.RMWOp.XCHG: _interpreter.RMW_OP.XCHG,
     }
 
     def __init__(self) -> None:
@@ -418,131 +420,27 @@ class InterpreterBuilder:
 
     # constants
 
-    def get_half_ty(self):
-        return tl.float16
-
-    def get_bf16_ty(self):
-        return tl.bfloat16
-
-    def get_float_ty(self):
-        return tl.float32
-
-    def get_double_ty(self):
-        return tl.float64
-
-    def get_int1_ty(self):
-        return tl.int1
-
-    def get_int8_ty(self):
-        return tl.int8
-
-    def get_uint8_ty(self):
-        return tl.uint8
-
-    def get_int16_ty(self):
-        return tl.int16
-
-    def get_uint16_ty(self):
-        return tl.uint16
-
-    def get_int32_ty(self):
-        return tl.int32
-
-    def get_uint32_ty(self):
-        return tl.uint32
-
-    def get_int64_ty(self):
-        return tl.int64
-
-    def get_uint64_ty(self):
-        return tl.uint64
-
-    def get_fp8e4nv_ty(self):
-        return tl.float8e4nv
-
-    def get_fp8e4b15_ty(self):
-        return tl.float8e4b15
-
-    def get_fp8e4b8_ty(self):
-        return tl.float8e4b8
-
-    def get_fp8e5_ty(self):
-        return tl.float8e5
-
-    def get_fp8e5b16_ty(self):
-        return tl.float8e5b16
-
-    def get_ptr_ty(self, elt_ty, addr_space):
-        return tl.pointer_type(elt_ty, addr_space)
-
-    def get_block_ty(self, dtype, shape):
-        return tl.block_type(dtype, shape)
-
-    def get_int1(self, value):
-        return TensorHandle(np.array([value], dtype=np.bool_), tl.int1)
-
-    def get_uint8(self, value):
-        return TensorHandle(np.array([value], dtype=np.uint8), tl.uint8)
-
-    def get_int8(self, value):
-        return TensorHandle(np.array([value], dtype=np.int8), tl.int8)
-
-    def get_uint16(self, value):
-        return TensorHandle(np.array([value], dtype=np.uint16), tl.uint16)
-
-    def get_int16(self, value):
-        return TensorHandle(np.array([value], dtype=np.int16), tl.int16)
-
-    def get_uint32(self, value):
-        return TensorHandle(np.array([value], dtype=np.uint32), tl.uint32)
-
-    def get_int32(self, value):
-        return TensorHandle(np.array([value], dtype=np.int32), tl.int32)
-
-    def get_uint64(self, value):
-        return TensorHandle(np.array([value], dtype=np.uint64), tl.uint64)
-
-    def get_int64(self, value):
-        return TensorHandle(np.array([value], dtype=np.int64), tl.int64)
-
-    def get_fp16(self, value):
-        return TensorHandle(np.array([value], dtype=np.float16), tl.float16)
-
-    def get_bf16(self, value):
-        return self.create_fp_trunc(self.get_fp32(value), tl.bfloat16)
-
-    def get_fp32(self, value):
-        return TensorHandle(np.array([value], dtype=np.float32), tl.float32)
-
-    def get_fp64(self, value):
-        return TensorHandle(np.array([value], dtype=np.float64), tl.float64)
-
-    def get_null_value(self, type):
-        return TensorHandle(np.array([0], dtype=_get_np_dtype(type)), type)
+    def constant(self, dtype, value):
+        if dtype == tl.bfloat16:
+            return self.truncf(dtype, self.constant(tl.float32, value))
+        np_dtype = _get_np_dtype(dtype)
+        if value == -1 and np.issubdtype(np_dtype, np.unsignedinteger):
+            value = np.iinfo(np_dtype).max
+        return TensorHandle(np.array([value], dtype=np_dtype), dtype)
 
     # programming model
-    def create_get_program_id(self, axis):
+    def get_program_id(self, axis):
         if self.grid_idx is None:
             raise ValueError("grid_idx is None")
         return TensorHandle(np.array([self.grid_idx[axis]], dtype=np.int32), tl.int32)
 
-    def create_get_num_programs(self, axis):
+    def get_num_programs(self, axis):
         return TensorHandle(np.array([self.grid_dim[axis]], dtype=np.int32), tl.int32)
 
     # memory ops
-    def get_cache_policy(self, cache_modifier, eviction_policy):
-        return None
-
-    def create_load(self, ptr, cache_policy, is_volatile):
-        mask = TensorHandle(np.ones_like(ptr.data, dtype=bool), tl.int1)
-        other = None
-        return self.create_masked_load(ptr, mask, other, cache_policy, is_volatile)
-
-    def create_store(self, ptr, val, cache_policy):
-        mask = TensorHandle(np.ones_like(ptr.data, dtype=bool), tl.int1)
-        return self.create_masked_store(ptr, val, mask, cache_policy)
-
-    def create_masked_load(self, ptrs, mask, other, cache_policy, is_volatile):
+    def load(self, ptrs, *, mask=None, other=None, cache_policy=None, is_volatile=False):
+        if mask is None:
+            mask = TensorHandle(np.ones_like(ptrs.data, dtype=bool), tl.int1)
         dtype_tt = ptrs.get_element_ty()
         dtype_np = _get_np_dtype(dtype_tt)
         if other is None:
@@ -550,11 +448,13 @@ class InterpreterBuilder:
         ret = _interpreter.load(ptrs.data, mask.data, other.data, dtype_np)
         return TensorHandle(ret, dtype_tt)
 
-    def create_masked_store(self, ptrs, value, mask, cache_policy):
+    def store(self, ptrs, value, *, mask=None, cache_policy=None):
+        if mask is None:
+            mask = TensorHandle(np.ones_like(ptrs.data, dtype=bool), tl.int1)
         return _interpreter.store(ptrs.data, value.data, mask.data)
 
     # casting ops
-    def cast_impl(self, src, dst_type):
+    def cast_impl(self, dst_type, src):
         src_element_type = src.dtype.scalar
         dst_element_type = dst_type.scalar
         if (src_element_type == tl.bfloat16 and dst_element_type == tl.float32) or \
@@ -564,24 +464,21 @@ class InterpreterBuilder:
         else:
             return TensorHandle(src.data.astype(_get_np_dtype(dst_type)), dst_type.scalar)
 
-    create_si_to_fp = lambda self, src, dst_type: self.cast_impl(src, dst_type)
-    create_ui_to_fp = lambda self, src, dst_type: self.cast_impl(src, dst_type)
-    create_fp_to_si = lambda self, src, dst_type: self.cast_impl(src, dst_type)
-    create_fp_to_ui = lambda self, src, dst_type: self.cast_impl(src, dst_type)
-    create_fp_ext = lambda self, src, dst_type: self.cast_impl(src, dst_type)
-    create_fp_trunc = lambda self, src, dst_type: self.cast_impl(src, dst_type)
-    create_int_cast = lambda self, src, dst_type, is_signed: self.cast_impl(src, dst_type)
+    sitofp = uitofp = fptosi = fptoui = extf = truncf = cast_impl
 
-    def create_fp_to_fp(self, src, dst_type, rounding_mode):
+    def int_cast(self, src, dst_type, is_signed):
+        return self.cast_impl(dst_type, src)
+
+    def fp_to_fp(self, dst_type, src, *, rounding=None):
         src_element_type = src.dtype.scalar
         dst_element_type = dst_type.scalar
         if (src_element_type == tl.bfloat16 and dst_element_type == tl.float16) or \
            (src_element_type == tl.float16 and dst_element_type == tl.bfloat16):
-            return self.cast_impl(self.cast_impl(src, tl.float32), dst_type)
-        data = _convert_float(src.data, src_element_type, dst_element_type, rounding_mode).view(_get_np_dtype(dst_type))
+            return self.cast_impl(dst_type, self.cast_impl(tl.float32, src))
+        data = _convert_float(src.data, src_element_type, dst_element_type, rounding).view(_get_np_dtype(dst_type))
         return TensorHandle(data, dst_type.scalar)
 
-    def create_bitcast(self, src, dst_type):
+    def bitcast(self, dst_type, src):
         return TensorHandle(src.data.view(_get_np_dtype(dst_type)), dst_type.scalar)
 
     # binary operators
@@ -603,67 +500,72 @@ class InterpreterBuilder:
 
         return TensorHandle(output, tl_dtype)
 
-    create_fadd = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.add)
-    create_fmul = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.multiply)
-    create_fdiv = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.divide)
-    create_frem = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.fmod)
-    create_fsub = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.subtract)
-    create_fneg = lambda self, input: self.unary_op(input, np.negative)
-    create_mul = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.multiply)
-    create_precise_divf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.divide)
-    create_approx_divf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.divide)
-    create_sdiv = lambda self, lhs, rhs: self.create_idiv(lhs, rhs)
-    create_udiv = lambda self, lhs, rhs: self.create_idiv(lhs, rhs)
+    addf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.add)
+    mulf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.multiply)
+    divf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.divide)
+    remf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.fmod)
+    subf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.subtract)
+    negf = lambda self, input: self.unary_op(input, np.negative)
+    muli = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.multiply)
+    precise_divf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.divide)
+    approx_divf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.divide)
+    divsi = lambda self, lhs, rhs: self.idiv(lhs, rhs)
+    divui = lambda self, lhs, rhs: self.idiv(lhs, rhs)
     # LLVM has 'numpy.fmod', not 'numpy.remainder', semantics on integer remainders.
-    create_srem = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.fmod)
-    create_urem = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.fmod)
-    create_add = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.add)
-    create_sub = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.subtract)
-    create_shl = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.left_shift)
-    create_lshr = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.right_shift)
-    create_minsi = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.minimum)
-    create_minui = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.minimum)
-    create_minimumf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.minimum)
-    create_minnumf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.fmin)
-    create_maxsi = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.maximum)
-    create_maxui = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.maximum)
-    create_maximumf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.maximum)
-    create_maxnumf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.fmax)
-    create_icmpSLE = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.less_equal)
-    create_icmpSLT = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.less)
-    create_icmpSGE = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.greater_equal)
-    create_icmpSGT = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.greater)
-    create_icmpULE = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.less_equal)
-    create_icmpULT = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.less)
-    create_icmpUGE = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.greater_equal)
-    create_icmpUGT = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.greater)
-    create_icmpEQ = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.equal)
-    create_icmpNE = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.not_equal)
-    create_fcmpOLT = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.less)
-    create_fcmpOGT = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.greater)
-    create_fcmpOLE = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.less_equal)
-    create_fcmpOGE = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.greater_equal)
-    create_fcmpOEQ = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.equal)
-    create_fcmpONE = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.not_equal)
-    create_fcmpULT = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.less)
-    create_fcmpUGT = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.greater)
-    create_fcmpULE = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.less_equal)
-    create_fcmpUGE = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.greater_equal)
-    create_fcmpUEQ = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.equal)
-    create_fcmpUNE = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.not_equal)
-    create_and = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.bitwise_and)
-    create_xor = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.bitwise_xor)
-    create_or = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.bitwise_or)
-    create_int_to_ptr = create_bitcast
-    create_ptr_to_int = create_bitcast
+    remsi = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.fmod)
+    remui = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.fmod)
+    addi = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.add)
+    subi = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.subtract)
+    shli = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.left_shift)
+    shrui = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.right_shift)
+    minsi = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.minimum)
+    minui = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.minimum)
+    minimumf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.minimum)
+    minnumf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.fmin)
+    maxsi = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.maximum)
+    maxui = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.maximum)
+    maximumf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.maximum)
+    maxnumf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.fmax)
 
-    def create_idiv(self, lhs, rhs):
+    def cmpi(self, predicate, lhs, rhs):
+        op = {
+            CmpIPredicate.sle: np.less_equal,
+            CmpIPredicate.ule: np.less_equal,
+            CmpIPredicate.slt: np.less,
+            CmpIPredicate.ult: np.less,
+            CmpIPredicate.sge: np.greater_equal,
+            CmpIPredicate.uge: np.greater_equal,
+            CmpIPredicate.sgt: np.greater,
+            CmpIPredicate.ugt: np.greater,
+            CmpIPredicate.eq: np.equal,
+            CmpIPredicate.ne: np.not_equal,
+        }[predicate]
+        return self.binary_op(lhs, rhs, op)
+
+    def cmpf(self, predicate, lhs, rhs):
+        op = {
+            CmpFPredicate.OLE: np.less_equal,
+            CmpFPredicate.OLT: np.less,
+            CmpFPredicate.OGE: np.greater_equal,
+            CmpFPredicate.OGT: np.greater,
+            CmpFPredicate.OEQ: np.equal,
+            CmpFPredicate.UNE: np.not_equal,
+        }[predicate]
+        return self.binary_op(lhs, rhs, op)
+
+    andi = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.bitwise_and)
+    xori = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.bitwise_xor)
+    ori = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.bitwise_or)
+    int_to_ptr = bitcast
+    ptr_to_int = bitcast
+
+    def idiv(self, lhs, rhs):
         # Triton has IEEE, not numpy/torch, semantics for %, and those carry
         # through to //, so we have to use a nonstandard expression to get a
         # reference result for //.
         return TensorHandle((lhs.data - np.fmod(lhs.data, rhs.data)) // rhs.data, lhs.dtype.scalar)
 
-    def create_ashr(self, lhs, rhs):
+    def shrsi(self, lhs, rhs):
         # Triton's rshift operator depends on the signedness of the left operand
         lhs_dtype = _get_signed_np_dtype(lhs.data.dtype)
         rhs_dtype = _get_signed_np_dtype(rhs.data.dtype)
@@ -673,7 +575,7 @@ class InterpreterBuilder:
         rhs = TensorHandle(rhs_data, rhs.dtype)
         return self.binary_op(lhs, rhs, np.right_shift)
 
-    def create_umulhi(self, lhs, rhs):
+    def mulhiui(self, lhs, rhs):
         # umulhi multiplies the operands as unsigned integers, so signed inputs
         # take part through their bit pattern: reinterpret them at their own
         # width before widening, and reinterpret the high half back at the end.
@@ -699,15 +601,15 @@ class InterpreterBuilder:
 
         return TensorHandle(output, tl_dtype)
 
-    def create_clampf(self, arg, lo, hi, propagate_nans):
-        if propagate_nans == _ir.PROPAGATE_NAN.NONE:
+    def clampf(self, arg, lo, hi, propagate_nans):
+        if propagate_nans == tt_enums.PropagateNan.NONE:
             return self.binary_op(self.binary_op(arg, lo, np.fmax), hi, np.fmin)
         else:
             return self.ternary_op(arg, lo, hi, np.clip)
 
-    create_select = lambda self, cond, lhs, rhs: self.ternary_op(cond, lhs, rhs, np.where)
+    select = lambda self, cond, lhs, rhs: self.ternary_op(cond, lhs, rhs, np.where)
 
-    def create_fma(self, x, y, z):
+    def fma(self, x, y, z):
         # An fma rounds once, but multiplying and then adding rounds twice.
         # float64 intermediate rounding is safe for float16, but not float32.
         dtype = z.data.dtype
@@ -724,7 +626,7 @@ class InterpreterBuilder:
     def unary_op(self, arg, op):
         return TensorHandle(op(arg.data), arg.dtype.scalar)
 
-    def create_fabs(self, arg):
+    def absf(self, arg):
         # Mask out the sign bit based on the primitive length
         dtype_tt = arg.dtype
         mask_bitwidth = dtype_tt.primitive_bitwidth - 1
@@ -734,32 +636,33 @@ class InterpreterBuilder:
         ret = (data & mask).view(_get_np_dtype(dtype_tt))
         return TensorHandle(ret, arg.dtype.scalar)
 
-    create_cos = lambda self, arg: self.unary_op(arg, np.cos)
-    create_exp = lambda self, arg: self.unary_op(arg, np.exp)
-    create_exp2 = lambda self, arg: self.unary_op(arg, np.exp2)
-    create_iabs = lambda self, arg: self.unary_op(arg, np.abs)
-    create_floor = lambda self, arg: self.unary_op(arg, np.floor)
-    create_ceil = lambda self, arg: self.unary_op(arg, np.ceil)
-    create_log = lambda self, arg: self.unary_op(arg, np.log)
-    create_log2 = lambda self, arg: self.unary_op(arg, np.log2)
-    create_precise_sqrt = lambda self, arg: self.unary_op(arg, np.sqrt)
-    create_sqrt = lambda self, arg: self.unary_op(arg, np.sqrt)
-    create_sin = lambda self, arg: self.unary_op(arg, np.sin)
+    cos = lambda self, arg: self.unary_op(arg, np.cos)
+    exp = lambda self, arg: self.unary_op(arg, np.exp)
+    exp2 = lambda self, arg: self.unary_op(arg, np.exp2)
+    absi = lambda self, arg: self.unary_op(arg, np.abs)
+    floor = lambda self, arg: self.unary_op(arg, np.floor)
+    ceil = lambda self, arg: self.unary_op(arg, np.ceil)
+    log = lambda self, arg: self.unary_op(arg, np.log)
+    log2 = lambda self, arg: self.unary_op(arg, np.log2)
+    precise_sqrt = lambda self, arg: self.unary_op(arg, np.sqrt)
+    sqrt = lambda self, arg: self.unary_op(arg, np.sqrt)
+    sin = lambda self, arg: self.unary_op(arg, np.sin)
 
-    def create_erf(self, arg):
+    def erf(self, arg):
         ret = np_erf_fp32(arg.data) if arg.data.dtype == np.float32 else np_erf_fp64(arg.data)
         return TensorHandle(ret, arg.dtype.scalar)
 
-    def create_rsqrt(self, arg):
+    def rsqrt(self, arg):
         return TensorHandle(1 / np.sqrt(arg.data), arg.dtype.scalar)
 
     # tensor operators
-    create_reshape = lambda self, arg, shape, allow_reorder: TensorHandle(arg.data.reshape(shape), arg.dtype.scalar)
+    def reshape(self, result_ty, arg, *, allow_reorder):
+        return TensorHandle(arg.data.reshape(result_ty.shape), arg.dtype.scalar)
 
-    def create_trans(self, arg, perm):
+    def trans(self, arg, perm):
         return TensorHandle(np.transpose(arg.data, perm), arg.dtype.scalar)
 
-    def create_dot(self, a, b, d, input_precision, max_num_imprecise_acc):
+    def dot(self, a, b, d, input_precision, max_num_imprecise_acc):
         a_data = a.data
         b_data = b.data
         if (a.dtype.primitive_bitwidth == 8 and a.dtype.is_floating()) or \
@@ -768,10 +671,11 @@ class InterpreterBuilder:
             b_data = _convert_float(b_data, b.dtype, tl.float16, None).view(np.float16)
         return TensorHandle(np.matmul(a_data, b_data, dtype=d.data.dtype) + d.data, d.dtype.scalar)
 
-    def create_make_range(self, ret_ty, start, stop):
+    def make_range(self, ret_ty, start, stop):
         return TensorHandle(np.arange(start, stop, dtype=np.int32), tl.int32)
 
-    def create_histogram(self, data, bins, mask):
+    def histogram(self, result_ty, data, *, mask=None):
+        bins = result_ty.shape[0]
         if mask is None:
             mask = TensorHandle(np.ones_like(data.data, dtype=bool), tl.int1)
 
@@ -794,72 +698,72 @@ class InterpreterBuilder:
         histogram[0] -= np.logical_not(valid).sum()
         return TensorHandle(histogram, tl.int32)
 
-    def create_gather(self, src, indices, axis):
+    def gather(self, src, indices, axis):
         return TensorHandle(np.take_along_axis(src.data, indices.data, axis=axis), src.dtype.scalar)
 
     # pointer arithmetic
 
-    def create_addptr(self, ptr, offset):
+    def addptr(self, result_ty, ptr, offset):
         dtype_tt = ptr.get_element_ty()
         element_bitwidth = dtype_tt.primitive_bitwidth
         # int1's bitwidth is 1, but we need to use 8 for pointer arithmetic
         element_bytewidth = max(1, element_bitwidth // 8)
         return TensorHandle(ptr.data + element_bytewidth * offset.data.astype(np.uint64), ptr.dtype)
 
-    def create_expand_dims(self, arg, axis):
+    def expand_dims(self, arg, axis):
         return TensorHandle(np.expand_dims(arg.data, axis), arg.dtype.scalar)
 
-    def create_broadcast(self, arg, shape):
-        return TensorHandle(np.broadcast_to(arg.data, shape), arg.dtype.scalar)
+    def broadcast(self, result_ty, arg):
+        return TensorHandle(np.broadcast_to(arg.data, result_ty.shape), arg.dtype.scalar)
 
-    def create_cat(self, lhs, rhs):
+    def cat(self, result_ty, lhs, rhs):
         return TensorHandle(np.concatenate([lhs.data, rhs.data]), lhs.dtype.scalar)
 
-    def create_join(self, lhs, rhs):
+    def join(self, result_ty, lhs, rhs):
         # Triton only supports joining two original tensors into a new one along the last axis
         return TensorHandle(np.stack([lhs.data, rhs.data], axis=-1), lhs.dtype.scalar)
 
-    def create_split(self, val):
+    def split(self, val, *, results):
         # Triton only supports splitting the original tensor into two along the last axis
         return (TensorHandle(val.data[..., 0], val.dtype.scalar), TensorHandle(val.data[..., 1], val.dtype.scalar))
 
-    def create_splat(self, ret_ty, arg):
+    def splat(self, ret_ty, arg):
         shape = ret_ty.shape
         if isinstance(arg.dtype, tl.block_type):
             return TensorHandle(np.full(shape, arg.data[0], dtype=_get_np_dtype(arg.dtype)), arg.dtype.scalar)
         else:  # scalar
             return TensorHandle(np.full(shape, arg.data, dtype=_get_np_dtype(arg.dtype)), arg.dtype.scalar)
 
-    def create_unsplat(self, arg):
+    def unsplat(self, arg):
         return TensorHandle(np.full((1, ), arg.data[0], dtype=_get_np_dtype(arg.dtype)), arg.dtype.scalar)
 
-    def create_atomic_cas(self, ptr, cmp, val, sem, scope):
+    def atomic_cas(self, result_ty, ptr, cmp, val, sem, scope):
         if sem not in self.ir_sem_to_interpreter_sem:
             raise ValueError(f"unsupported semantic {sem}")
         sem = self.ir_sem_to_interpreter_sem[sem]
         return TensorHandle(_interpreter.atomic_cas(ptr.data, cmp.data, val.data, sem), cmp.dtype.scalar)
 
-    def create_atomic_load(self, ptr, mask, sem, scope):
-        return self.create_masked_load(ptr, mask, None, None, True)
+    def atomic_load(self, ptr, sem, scope, *, mask):
+        return self.load(ptr, mask=mask, is_volatile=True)
 
-    def create_atomic_store(self, ptr, val, mask, sem, scope):
-        return self.create_masked_store(ptr, val, mask, None)
+    def atomic_store(self, ptr, val, sem, scope, *, mask):
+        return self.store(ptr, val, mask=mask)
 
-    def create_atomic_poll(self, ptr, expected, timeout_ns, sem, scope):
+    def atomic_poll(self, ptr, expected, sem, scope, *, timeout=None):
         matched = np.zeros(ptr.data.shape, dtype=np.bool_)
-        start_ns = time.perf_counter_ns() if timeout_ns is not None else None
+        start_ns = time.perf_counter_ns() if timeout is not None else None
         for index in np.ndindex(ptr.data.shape):
             element_ptr = TensorHandle(np.asarray(ptr.data[index]), ptr.dtype)
             while True:
-                value = self.create_load(element_ptr, None, True)
+                value = self.load(element_ptr, is_volatile=True)
                 if value.data.item() == expected.data[index]:
                     matched[index] = True
                     break
-                if timeout_ns is not None and time.perf_counter_ns() - start_ns >= timeout_ns.data.item():
+                if timeout is not None and time.perf_counter_ns() - start_ns >= timeout.data.item():
                     break
         return TensorHandle(matched, tl.int1)
 
-    def create_atomic_rmw(self, rmwOp, ptr, val, mask, sem, scope):
+    def atomic_rmw(self, result_ty, rmwOp, ptr, val, sem, scope, *, mask):
         if rmwOp not in self.ir_rmw_op_to_interpreter_rmw_op:
             raise ValueError(f"unsupported rmwOp {rmwOp}")
         if sem not in self.ir_sem_to_interpreter_sem:
@@ -868,13 +772,13 @@ class InterpreterBuilder:
         sem = self.ir_sem_to_interpreter_sem[sem]
         return TensorHandle(_interpreter.atomic_rmw(rmwOp, ptr.data, val.data, mask.data, sem), val.dtype.scalar)
 
-    def create_extern_elementwise(self, libName, libPath, symbol, argList, retType, isPure):
+    def extern_elementwise(self, retType, argList, libName, libPath, symbol, isPure):
         raise NotImplementedError("extern_elementwise not supported in interpreter mode")
 
-    def create_inline_asm(self, inlineAsm, constraints, values, type, isPure, pack):
+    def inline_asm(self, inlineAsm, constraints, values, type, isPure, pack):
         raise NotImplementedError("inline_asm not supported in interpreter mode")
 
-    def create_print(self, prefix, hex, values, isSigned):
+    def print_(self, prefix, hex, values, isSigned):
         # NOTE: the `isSigned` variable is not really used here; because Signness is already known
         # by `values` themselves in python interpreter, thus not really needed here;
         # it is only used for triton PrintOpToLLVM to correctly construct the format specifier.
@@ -896,89 +800,86 @@ class InterpreterBuilder:
         if hex:
             np.set_printoptions(formatter=None)
 
-    def create_assert(self, condition, message):
+    def assert_(self, condition, message):
         # Interpreter's device_assert function has a different format than Triton's device_assert
         assert condition, f"{message}"
 
-    def create_assume(self, condition):
+    def assume(self, condition):
         assert condition, "Assume failed"
 
-    def create_barrier(self):
+    def barrier(self, addr_space):
         # Triton's barrier applies to each program in a grid, so it's a no-op in the interpreter
         pass
 
-    def create_make_tensor_descriptor(self, base: TensorHandle, shape: List[TensorHandle], strides: List[TensorHandle],
-                                      tensor_shape: List[int], is_signed: bool, padding: str = "zero"):
-        desc = TensorDescHandle(base, shape, strides, tensor_shape, padding)
+    def descriptor_type(self, block, signed):
+        return block
+
+    def make_tensor_descriptor(self, block_type: tl.block_type, base: TensorHandle, shape: List[TensorHandle],
+                               strides: List[TensorHandle], *, padding):
+        desc = TensorDescHandle(base, shape, strides, block_type.shape, padding)
         desc.validate()
         return desc
 
-    def create_descriptor_load(self, desc: TensorDescHandle, indices: List[TensorHandle], cache_policy):
+    def descriptor_load(self, result_ty, desc: TensorDescHandle, indices: List[TensorHandle], *, cache_policy=None):
         ptrs, mask = desc.materialize_pointers(indices)
         dtype_tt = ptrs.get_element_ty()
         dtype_np = _get_np_dtype(dtype_tt)
         padding = desc.padding
-        if padding == _ir.PADDING_OPTION.PAD_ZERO:
+        if padding == tt_enums.PaddingOption.PAD_ZERO:
             other = TensorHandle(np.zeros_like(ptrs.data, dtype=dtype_np), dtype_tt)
-        elif padding == _ir.PADDING_OPTION.PAD_NAN:
+        elif padding == tt_enums.PaddingOption.PAD_NAN:
             other = TensorHandle(np.full_like(ptrs.data, float('nan'), dtype=dtype_np), dtype_tt)
         else:
             raise ValueError(f"unsupported padding {padding}")
-        result = self.create_masked_load(ptrs, mask, other, cache_policy=cache_policy, is_volatile=False)
+        result = self.load(ptrs, mask=mask, other=other, cache_policy=cache_policy)
         if desc.round_f32_to_tf32 and dtype_tt == tl.float32:
             result = TensorHandle(_round_f32_to_tf32(result.data), dtype_tt)
         return result
 
-    def create_descriptor_store(self, desc: TensorDescHandle, value: TensorHandle, indices: List[TensorHandle]):
+    def descriptor_store(self, desc: TensorDescHandle, value: TensorHandle, indices: List[TensorHandle]):
         ptrs, mask = desc.materialize_pointers(indices)
-        return self.create_masked_store(ptrs, value, mask, None)
+        return self.store(ptrs, value, mask=mask)
 
-    def create_descriptor_gather(self, desc: TensorDescHandle, x_offsets: TensorHandle, y_offset: TensorHandle, type):
+    def descriptor_gather(self, result_ty, desc: TensorDescHandle, x_offsets: TensorHandle, y_offset: TensorHandle):
         dtype = desc.base.dtype.element_ty
         np_dtype = _get_np_dtype(dtype)
         result = np.zeros([x_offsets.data.shape[0], desc.block_shape[-1]], dtype=np_dtype)
-        cache_policy = None
         for i, x_offset in enumerate(x_offsets.data):
             indices = [TensorHandle(x_offset, tl.int32), y_offset]
-            result[i, :] = self.create_descriptor_load(desc, indices, cache_policy).data
+            result[i, :] = self.descriptor_load(result_ty, desc, indices).data
         return TensorHandle(result, dtype)
 
-    def create_descriptor_scatter(self, desc: TensorDescHandle, value: TensorHandle, x_offsets: TensorHandle,
-                                  y_offset: TensorHandle):
+    def descriptor_scatter(self, desc: TensorDescHandle, x_offsets: TensorHandle, y_offset: TensorHandle,
+                           value: TensorHandle):
         for i, x_offset in enumerate(x_offsets.data):
             slice = TensorHandle(value.data[i], value.dtype)
             indices = [TensorHandle(x_offset, tl.int32), y_offset]
-            self.create_descriptor_store(desc, slice, indices)
+            self.descriptor_store(desc, slice, indices)
 
-    def get_all_ones_value(self, type):
-        np_type = _get_np_dtype(type)
-        if np.issubdtype(np_type, np.unsignedinteger):
-            return TensorHandle(np.full(1, np.iinfo(np_type).max, dtype=np_type), type.scalar)
-        elif np.issubdtype(np_type, np.signedinteger):
-            return TensorHandle(np.full(1, -1, dtype=np_type), type.scalar)
-        elif np_type == np.bool_:
-            return TensorHandle(np.full(1, True, dtype=np_type), type.scalar)
-        else:
-            raise TypeError(f"unsupported type {type}")
-
-    def create_dot_scaled(self, lhs: TensorHandle, lhs_scale_handle: Optional[TensorHandle],
-                          lhs_format_enum: _ir.ScaleDotElemTypeTY, rhs: TensorHandle,
-                          rhs_scale_handle: Optional[TensorHandle], rhs_format_enum: _ir.ScaleDotElemTypeTY,
-                          fast_math: bool, lhs_k_pack: bool, rhs_k_pack: bool,
-                          acc_handle: TensorHandle) -> TensorHandle:
-        compute_type = tl.float16 if _ir.ScaleDotElemTypeTY.FP16 in (lhs_format_enum, rhs_format_enum) else tl.bfloat16
-        lhs_data = _prepare_dot_scaled_operand(lhs, lhs_scale_handle, lhs_format_enum, lhs_k_pack, compute_type,
-                                               is_rhs=False)
-        rhs_data = _prepare_dot_scaled_operand(rhs, rhs_scale_handle, rhs_format_enum, rhs_k_pack, compute_type,
-                                               is_rhs=True)
+    def dot_scaled(self, result_ty, lhs: TensorHandle, rhs: TensorHandle, acc_handle: TensorHandle,
+                   lhs_format_enum: tt_enums.ScaleDotElemType, rhs_format_enum: tt_enums.ScaleDotElemType,
+                   fast_math: bool, *, a_scale: Optional[TensorHandle], b_scale: Optional[TensorHandle],
+                   lhs_k_pack: bool, rhs_k_pack: bool) -> TensorHandle:
+        compute_type = tl.float16 if tt_enums.ScaleDotElemType.FP16 in (lhs_format_enum,
+                                                                        rhs_format_enum) else tl.bfloat16
+        lhs_data = _prepare_dot_scaled_operand(lhs, a_scale, lhs_format_enum, lhs_k_pack, compute_type, is_rhs=False)
+        rhs_data = _prepare_dot_scaled_operand(rhs, b_scale, rhs_format_enum, rhs_k_pack, compute_type, is_rhs=True)
 
         result = np.matmul(lhs_data, rhs_data) + acc_handle.data
         return TensorHandle(result, tl.float32)
 
 
-_MISSING = object()
+class InterpreterSemantic(TritonSemantic):
+
+    def __init__(self, builder):
+        super().__init__(options=builder.options, codegen_fns=builder.codegen_fns, module=None)
+        self.arith = self.math = self.tt = self.ttg = self.ops = builder
+
+
 interpreter_builder = InterpreterBuilder()
-interpreter_semantic: TritonSemantic = TritonSemantic(interpreter_builder)
+interpreter_semantic = InterpreterSemantic(interpreter_builder)
+
+_MISSING = object()
 
 
 class _LangPatchScope:
@@ -1001,7 +902,7 @@ class _LangPatchScope:
                 setattr(obj, name, original)
 
 
-def _patch_attr(obj, name, member, builder, scope: _LangPatchScope):
+def _patch_attr(obj, name, member, scope: _LangPatchScope):
     new_member = lambda *args, member=member, **kwargs: (member(*args, **
                                                                 {k: v
                                                                  for k, v in kwargs.items()
@@ -1009,10 +910,10 @@ def _patch_attr(obj, name, member, builder, scope: _LangPatchScope):
     scope.set_attr(obj, name, new_member)
 
 
-def _patch_builtin(pkg, builder, scope: _LangPatchScope):
+def _patch_builtin(pkg, scope: _LangPatchScope):
     for name, member in inspect.getmembers(pkg):
         if tl.core.is_builtin(member):
-            _patch_attr(pkg, name, member, builder, scope)
+            _patch_attr(pkg, name, member, scope)
 
 
 def _patch_lang_tensor(tensor, scope: _LangPatchScope):
@@ -1259,48 +1160,6 @@ def _patch_reduce_scan(scope: _LangPatchScope):
 
 def _patch_lang_core(lang, scope: _LangPatchScope):
 
-    def _new_to_ir(self, builder):
-        # We need to specify signedness for integer types in the numpy mode
-        if self.name == 'void':
-            return builder.get_void_ty()
-        elif self.name == 'int1':
-            return builder.get_int1_ty()
-        elif self.name == 'int8':
-            return builder.get_int8_ty()
-        elif self.name == 'uint8':
-            return builder.get_uint8_ty()
-        elif self.name == 'int16':
-            return builder.get_int16_ty()
-        elif self.name == 'uint16':
-            return builder.get_uint16_ty()
-        elif self.name == 'int32':
-            return builder.get_int32_ty()
-        elif self.name == 'uint32':
-            return builder.get_uint32_ty()
-        elif self.name == 'int64':
-            return builder.get_int64_ty()
-        elif self.name == 'uint64':
-            return builder.get_uint64_ty()
-        elif self.name == 'fp8e5':
-            return builder.get_fp8e5_ty()
-        elif self.name == 'fp8e4nv':
-            return builder.get_fp8e4nv_ty()
-        elif self.name == 'fp8e4b15':
-            return builder.get_fp8e4b15_ty()
-        elif self.name == 'fp8e5b16':
-            return builder.get_fp8e5b16_ty()
-        elif self.name == 'fp8e4b8':
-            return builder.get_fp8e4b8_ty()
-        elif self.name == 'fp16':
-            return builder.get_half_ty()
-        elif self.name == 'bf16':
-            return builder.get_bf16_ty()
-        elif self.name == 'fp32':
-            return builder.get_float_ty()
-        elif self.name == 'fp64':
-            return builder.get_double_ty()
-        raise ValueError(f'fail to convert {self} to ir type')
-
     # can't just map lang.static_range to `range`, because `tl.static_range`
     # can get `step` passed by keyword
     def _new_range(arg1, arg2=None, step=None, **kwargs):
@@ -1332,7 +1191,10 @@ def _patch_lang_core(lang, scope: _LangPatchScope):
     scope.set_attr(lang.condition, "__bool__", lambda self: bool(self.condition))
     scope.set_attr(lang, "static_assert", _new_static_assert)
     scope.set_attr(lang, "static_print", print)
-    scope.set_attr(lang.dtype, "to_ir", _new_to_ir)
+    # The interpreter consumes frontend types directly, including their signedness.
+    for ty in (tl.dtype, tl.pointer_type, tl.block_type):
+        scope.set_attr(ty, "to_ir", lambda self, options=None: self)
+    scope.set_attr(tl.core._CachePolicy, "_to_ir", lambda self: None)
     scope.set_attr(lang, "multiple_of", partial(_set_attr, name="tt.divisibility"))
     scope.set_attr(lang, "max_contiguous", partial(_set_attr, name="tt.contiguity"))
     scope.set_attr(lang, "max_constancy", partial(_set_attr, name="tt.constancy"))
@@ -1345,13 +1207,13 @@ def _patch_lang(fn):
     langs = [value for _, value in fn.__globals__.items() if inspect.ismodule(value) and value in [tl, tl.core]]
     assert len(langs) >= 1, "triton.language must be visible from within jit'd function"
     for lang in langs:
-        _patch_builtin(lang, interpreter_builder, scope)
-        _patch_builtin(lang.tensor, interpreter_builder, scope)
+        _patch_builtin(lang, scope)
+        _patch_builtin(lang.tensor, scope)
         if lang == tl:
-            _patch_builtin(lang.math, interpreter_builder, scope)
+            _patch_builtin(lang.math, scope)
         _patch_lang_tensor(lang.tensor, scope)
         _patch_lang_core(lang, scope)
-    _patch_builtin(tl.core.tensor_descriptor_base, interpreter_builder, scope)
+    _patch_builtin(tl.core.tensor_descriptor_base, scope)
     return scope
 
 

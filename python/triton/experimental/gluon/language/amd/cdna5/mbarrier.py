@@ -1,6 +1,7 @@
 import triton.experimental.gluon.language._core as ttgl
+from triton._C.mlir.dialects import amdg_ops as amdg
+from triton.experimental.gluon.language._core import _unwrap_if_constexpr, builtin
 from triton.experimental.gluon.language._layouts import SwizzledSharedLayout
-from triton.experimental.gluon.language._core import builtin, _unwrap_if_constexpr
 
 __all__ = ["MBarrierLayout", "init", "wait", "arrive"]
 
@@ -31,7 +32,7 @@ def init(mbarrier, count, _semantic=None):
         count (int): The initial count for the barrier. Must be a positive integer.
     """
     count = _unwrap_if_constexpr(count)
-    _semantic.builder.create_lds_barrier_init(mbarrier.handle, count)
+    amdg.init_barrier(mbarrier.handle, count)
 
 
 @builtin
@@ -48,7 +49,7 @@ def wait(mbarrier, phase, _semantic=None):
     """
     phase = _semantic.to_tensor(phase)
 
-    _semantic.builder.create_lds_barrier_wait(mbarrier.handle, phase.handle)
+    amdg.wait_barrier(mbarrier.handle, phase.handle)
 
 
 @builtin
@@ -71,5 +72,5 @@ def arrive(mbarrier, *, count=1, _semantic=None):
         int: Phase of the mbarrier prior to the ``arrive`` operation.
     """
     count = _unwrap_if_constexpr(count)
-    handle = _semantic.builder.create_lds_barrier_arrive(mbarrier.handle, count)
+    handle = amdg.arrive_barrier(mbarrier.handle, count)
     return ttgl.tensor(handle, ttgl.int32)

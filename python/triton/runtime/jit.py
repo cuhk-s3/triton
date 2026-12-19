@@ -19,7 +19,8 @@ from .driver import driver
 from . import _async_compile
 from .._utils import find_paths_if, get_iterable_path, type_canonicalisation_dict, is_namedtuple
 from .cache import get_cache_key
-from triton._C.libtriton import get_cache_invalidating_env_vars, native_specialize_impl, ir
+from triton._C.libtriton import get_cache_invalidating_env_vars, native_specialize_impl
+from triton._C.mlir import ir
 
 TRITON_MODULE = "triton.language"
 GLUON_MODULE = "triton.experimental.gluon.language"
@@ -276,7 +277,7 @@ class DependenciesFinder(ast.NodeVisitor):
 
 
 def _normalize_ty(ty) -> str:
-    import triton.language.core as core
+    from triton.language import core
     if isinstance(ty, str):
         ty = ty.strip()
         if ty.startswith("const "):
@@ -561,7 +562,7 @@ class JITCallable:
         from triton.language.core import constexpr_type
         return constexpr_type(self)
 
-    def _flatten_ir(self, handles: list[ir.value]) -> None:
+    def _flatten_ir(self, handles: list[ir.Value]) -> None:
         pass
 
     def _unsafe_update_src(self, new_src):

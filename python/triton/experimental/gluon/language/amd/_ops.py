@@ -1,10 +1,13 @@
 import math
 
 from triton import knobs
+from triton._C.libtriton import gluon_ir
+from triton._C.mlir.dialects import amdg_ops as amdg
 from triton.experimental.gluon.language import _core as ttgl
+from triton.experimental.gluon.language import _ir as ir
 from triton.experimental.gluon.language._semantic import _check
 
-from .._core import builtin, _unwrap_if_constexpr
+from .._core import _unwrap_if_constexpr, builtin
 from .._layouts import DotOperandLayout
 from ._layouts import AMDWMMALayout
 
@@ -24,8 +27,8 @@ def _downcast_format_to_elem_type(format):
 
 
 def _wrap_scaled_upcast_result(handle, elem_type, semantic):
-    shape = semantic.builder.get_shape_from_tensor(handle)
-    layout = semantic.builder.get_gluon_layout_from_tensor(handle)
+    shape = list(handle.type.shape)
+    layout = gluon_ir.get_gluon_layout_from_tensor(False, handle)
     ret_ty = ttgl.distributed_type(elem_type, shape, layout)
     return ttgl.tensor(handle, ret_ty)
 
@@ -92,10 +95,10 @@ def get_scaled_upcast_fp4_scale_layout(src, scale_factor, elem_type, axis, _sema
     _check(scale_factor > 0 and output_size % scale_factor == 0,
            lambda: f"Expected output axis extent {output_size} to be divisible by scale_factor {scale_factor}")
 
-    return _semantic.builder.get_scaled_upcast_fp4_scale_layout(
+    return gluon_ir.get_scaled_upcast_fp4_scale_layout(
         src.handle,
         output_size // scale_factor,
-        elem_type.to_ir(_semantic.builder),
+        elem_type.to_ir(_semantic.options),
         axis,
     )
 
@@ -127,7 +130,7 @@ def _load_shared_fp4_repacked(mem_desc, layout, semantic, parent_type):
 
     result_shape = _infer_fp4_repacked_shape(src_shape, layout.operand_index)
     ret_ty = ttgl.distributed_type(mem_desc.dtype, result_shape, layout)
-    handle = semantic.builder.create_local_load_packed_transposed(ret_ty.to_ir(semantic.builder), mem_desc.handle)
+    handle = amdg.local_load_packed_transposed(ret_ty.to_ir(semantic.options), mem_desc.handle)
     return ttgl.tensor(handle, ret_ty)
 
 
@@ -240,13 +243,13 @@ def _scaled_upcast(src, scale, elem_type, axis, semantic):
         _check(scale.dtype in {ttgl.int8, ttgl.uint8},
                lambda: f"Unsupported scale dtype for fp8 scaled_upcast: {scale.dtype}")
         ret_ty = scale.type.with_element_ty(elem_type)
-        handle = semantic.builder.create_scaled_upcast_fp8(ret_ty.to_ir(semantic.builder), src.handle, scale.handle)
+        handle = amdg.scaled_upcast_fp8(ret_ty.to_ir(semantic.options), src.handle, scale.handle)
         return _wrap_scaled_upcast_result(handle, elem_type, semantic)
 
     axis = _validate_scaled_upcast_fp4_args(src, scale, axis)
 
-    handle = semantic.builder.create_scaled_upcast_fp4(src.handle, scale.handle, elem_type.to_ir(semantic.builder),
-                                                       axis)
+    handle = amdg.scaled_upcast_fp4(ir.fp4_type(src.handle, elem_type.to_ir(semantic.options), axis), src.handle,
+                                    scale.handle, axis)
     return _wrap_scaled_upcast_result(handle, elem_type, semantic)
 
 
@@ -297,8 +300,8 @@ def _scaled_downcast(input, scale, elem_type, axis, semantic):
             input_shape, scale_shape, axis, input_shape[axis],
             "Expected scale shape for fp8 scaled_downcast to match the input shape on non-axis dimensions")
 
-        handle = semantic.builder.create_scaled_downcast_fp8(input.handle, scale.handle,
-                                                             elem_type.to_ir(semantic.builder), axis)
+        handle = amdg.scaled_downcast_fp8(
+            input.type.with_element_ty(elem_type).to_ir(semantic.options), input.handle, scale.handle, axis)
         ret_ty = input.type.with_element_ty(elem_type)
         return ttgl.tensor(handle, ret_ty)
 
@@ -313,9 +316,9 @@ def _scaled_downcast(input, scale, elem_type, axis, semantic):
         input_shape, scale_shape, axis, packed_output_axis_extent,
         "Expected scale shape for packed fp4 scaled_downcast to match the packed output shape on non-axis dimensions")
 
-    handle = semantic.builder.create_scaled_downcast_fp4(input.handle, scale.handle, axis)
-    shape = semantic.builder.get_shape_from_tensor(handle)
-    layout = semantic.builder.get_gluon_layout_from_tensor(handle)
+    handle = amdg.scaled_downcast_fp4(ir.fp4_type(input.handle, None, axis), input.handle, scale.handle, axis)
+    shape = list(handle.type.shape)
+    layout = gluon_ir.get_gluon_layout_from_tensor(False, handle)
     ret_ty = ttgl.distributed_type(elem_type, shape, layout)
     return ttgl.tensor(handle, ret_ty)
 

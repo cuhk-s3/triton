@@ -1,45 +1,17 @@
-import torch
+import os
 
+import torch
 import triton
 import triton.language as tl
-from triton._C.libtriton import ir
+from triton._C.mlir.dialects import arith
 from triton.language.core import builtin
-from typing import TypeVar, Type
-import builtins
-import os
-import pathlib
-from triton.compiler.code_generator import flatten_values_to_ir
-
-T = TypeVar('T')
-TensorTy = TypeVar('TensorTy')
-
-triton.language.__all__.append("custom_op")
-tensor: Type[TensorTy] = tl.tensor
-builder: ir.builder
-
-TRITON_BUILTIN = "__triton_builtin__"
-
-
-def _unwrap_if_constexpr(o):
-    if isinstance(o, list):
-        return [_unwrap_if_constexpr(x) for x in o]
-    if isinstance(o, builtins.tuple):
-        return builtins.tuple(_unwrap_if_constexpr(x) for x in o)
-    if isinstance(o, tuple):
-        return tuple(_unwrap_if_constexpr(x) for x in o)
-    return o.value if isinstance(o, tl.constexpr) else o
-
 
 DEVICE = triton.runtime.driver.active.get_active_torch_device()
 
 
 @builtin
-def custom_op(x, sanitize_overflow: tl.constexpr = True, _semantic=None):
-    x = _unwrap_if_constexpr(x)
-    builder = _semantic.builder
-    arg_handles = []
-    arg_handles.extend(flatten_values_to_ir([x]))
-    return tl.tensor(builder.create_custom_op(arg_handles), x.type)
+def custom_op(x, _semantic=None):
+    return tl.tensor(arith.addf(x.handle, x.handle), x.type)
 
 
 @triton.jit
@@ -58,13 +30,9 @@ def add_kernel(
     tl.store(output_ptr + offsets, output, mask=mask)
 
 
-def test_custom_ops(tmp_path: pathlib.Path):
-    if os.environ.get('TRITON_EXT_ENABLED', '0') == '0':
-        return
-
-    # Extend Triton's operation builder with the plugin's operations.
-    LIB = 'python/triton/plugins/libMLIRDialectPlugin.so'
-    triton._C.libtriton.ir.builder.extend_with(LIB)
+def test_custom_ops():
+    if os.environ.get('TRITON_EXT_ENABLED', '0') != '0':
+        triton._C.libtriton.ir.extend_dialects_with('python/triton/plugins/libMLIRDialectPlugin.so')
 
     size = 8
     x = torch.zeros(size, device=DEVICE, dtype=torch.float32)

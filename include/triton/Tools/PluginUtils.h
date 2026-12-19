@@ -15,7 +15,6 @@
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Tools/Plugins/DialectPlugin.h"
-#include "python/src/ir.h"
 #include "triton/Version.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/DynamicLibrary.h"
@@ -31,7 +30,7 @@
 ///
 /// [MLIR_PLUGIN_API_VERSION]:
 /// https://github.com/llvm/llvm-project/blob/80d6e0b8/mlir/include/mlir/Tools/Plugins/PassPlugin.h#L32
-#define TRITON_PLUGIN_API_VERSION 2
+#define TRITON_PLUGIN_API_VERSION 3
 
 /// Use this helper macro on the public entry point for a Triton plugin.
 #define TRITON_PLUGIN_API extern "C" __attribute__((visibility("default")))
@@ -43,7 +42,6 @@ using AddPassCallback = void (*)(mlir::PassManager *,
                                  const std::vector<std::string> &);
 using RegisterPassCallback = void (*)();
 using RegisterDialectCallback = void (*)(mlir::DialectRegistry *);
-using AddOpCallback = void (*)(TritonOpBuilder &, std::vector<mlir::Value> &);
 
 /// Information provided by a plugin for loading its passes.
 struct PassInfo {
@@ -58,12 +56,6 @@ struct DialectInfo {
   const char *name;
   const char *version;
   RegisterDialectCallback registerDialect;
-};
-
-/// Information provided by a plugin for loading its custom ops.
-struct OpInfo {
-  const char *name;
-  AddOpCallback addOp;
 };
 
 /// Container for all plugin information; this is returned by the plugin
@@ -85,10 +77,6 @@ struct PluginInfo {
   DialectInfo *dialects;
   size_t numDialects;
 
-  /// The list of custom ops.
-  OpInfo *ops;
-  size_t numOps;
-
   /// Triton Version
   const char *tritonVersion;
 };
@@ -101,15 +89,6 @@ struct Pass {
 
   const char *name;
   const AddPassCallback addPass;
-};
-
-/// A helper structure for storing information about a pass registered by a
-/// plugin.
-struct Op {
-  Op(const char *name, AddOpCallback addOp) : name(name), addOp(addOp) {}
-
-  const char *name;
-  const AddOpCallback addOp;
 };
 
 /// A loaded Triton plugin.
@@ -151,11 +130,6 @@ public:
   /// this plugin. This function will crash with an LLVM usage
   /// error if the plugin provides invalid \c PluginInfo.
   void registerDialects(DialectRegistry &dialectRegistry) const;
-
-  /// List the custom operations; this allows us invoke the \c
-  /// AddOpCallback while knowing the operation name. This function will crash
-  /// with an LLVM usage error if the plugin provides invalid \c PluginInfo.
-  const std::vector<Op> listOps() const;
 
 private:
   TritonPlugin(const std::string &filename,

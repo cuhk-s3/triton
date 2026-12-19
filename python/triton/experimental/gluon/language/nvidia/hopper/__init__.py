@@ -1,12 +1,17 @@
 from __future__ import annotations
+
+from typing import TYPE_CHECKING, List, Tuple
+
+from triton._C.mlir.dialects import ttng_ops as ttng
 from triton.compiler.code_generator import unflatten_ir_values
+from triton.language._ir import defining_op
+
+from ... import _core
 from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, mma_v2
 from . import cluster, mbarrier, tma
-from ... import _core
 
-from typing import List, Tuple, TYPE_CHECKING
 if TYPE_CHECKING:
-    from triton._C.libtriton import ir
+    from triton._C.mlir import ir
 
 __all__ = [
     "CachePolicy",
@@ -39,7 +44,7 @@ def fence_async_shared(cluster=False, _semantic=None):
         cluster (bool): Whether to fence across cluster. Defaults to False.
     """
     cluster = _core._unwrap_if_constexpr(cluster)
-    _semantic.builder.create_fence_async_shared(cluster)
+    ttng.fence_async_shared(cluster)
 
 
 @_core.builtin
@@ -58,7 +63,7 @@ def async_store(dst, value, mbarrier, _semantic=None):
            lambda: f"expected 'mbarrier' to be a shared_memory_descriptor, but got a {type(mbarrier)}")
     _check(value.shape == dst.shape, lambda: f"source shape {value.shape} and destination shape {dst.shape} must match")
     _check(value.dtype == dst.dtype, lambda: f"source dtype {value.dtype} and destination dtype {dst.dtype} must match")
-    _semantic.builder.create_async_shared_store(dst.handle, value.handle, mbarrier.handle)
+    ttng.async_shared_store(value.handle, dst.handle, mbarrier.handle)
 
 
 class warpgroup_mma_accumulator_type(_core.base_type):
@@ -70,11 +75,11 @@ class warpgroup_mma_accumulator_type(_core.base_type):
     def __str__(self) -> str:
         return f"warpgroup_mma_accumulator<{self.tensor_type}>"
 
-    def _unflatten_ir(self, handles: List[ir.value], cursor: int) -> Tuple[warpgroup_mma_accumulator, int]:
+    def _unflatten_ir(self, handles: List[ir.Value], cursor: int) -> Tuple[warpgroup_mma_accumulator, int]:
         return warpgroup_mma_accumulator(handles[cursor], self.tensor_type), cursor + 1
 
-    def _flatten_ir_types(self, builder: ir.builder, out: List[ir.type]) -> None:
-        self.tensor_type._flatten_ir_types(builder, out)
+    def _flatten_ir_types(self, options, out: List[ir.Type]) -> None:
+        self.tensor_type._flatten_ir_types(options, out)
 
     def __eq__(self, other) -> bool:
         return type(self) is type(other) and self.tensor_type == other.tensor_type
@@ -84,17 +89,18 @@ class warpgroup_mma_accumulator_type(_core.base_type):
 
 
 class warpgroup_mma_accumulator(_core.base_value):
-    handle: ir.value
+    handle: ir.Value
     type: warpgroup_mma_accumulator_type
 
     def __init__(self, handle, tensor_type: _core.dtype):
         self.handle = handle
         self.type = warpgroup_mma_accumulator_type(tensor_type)
 
-    def _set_name(self, builder: ir.builder, name: str) -> None:
-        self.handle.set_loc(builder.create_name_loc(name, self.handle.get_loc()))
+    def _set_name(self, name: str) -> None:
+        from triton.language._ir import set_name
+        set_name(self.handle, name)
 
-    def _flatten_ir(self, handles: List[ir.value]) -> None:
+    def _flatten_ir(self, handles: List[ir.Value]) -> None:
         handles.append(self.handle)
 
 
@@ -116,7 +122,7 @@ def warpgroup_mma(a, b, acc, *, use_acc=True, precision=None, max_num_imprecise_
         b (shared_memory_descriptor): Right hand side operand.
         acc (tensor): Accumulator tensor.
         use_acc (bool): Whether to use the initial value of the accumulator. Defaults to True.
-        precision (str, optional): Dot input precision. Defaults to builder default.
+        precision (str, optional): Dot input precision. Defaults to the configured dot input precision.
         max_num_imprecise_acc (int): Max imprecise accumulations. Used for fp8 -> fp32 dot. Determines how many accumulation are done in limited precision. Defaults to None, which means no upcasting is done.
         is_async (bool): Whether operation is asynchronous. Defaults to False.
 
@@ -126,7 +132,7 @@ def warpgroup_mma(a, b, acc, *, use_acc=True, precision=None, max_num_imprecise_
     use_acc = _semantic.to_tensor(use_acc)
 
     if precision is None:
-        precision = _semantic.builder.options.default_dot_input_precision
+        precision = _semantic.options.default_dot_input_precision
     precision = _core._unwrap_if_constexpr(precision)
 
     precision = _semantic._str_to_dot_input_precision(precision)
@@ -134,7 +140,7 @@ def warpgroup_mma(a, b, acc, *, use_acc=True, precision=None, max_num_imprecise_
     K = a.type.shape[-1]
     if max_num_imprecise_acc is None:
         if a.dtype.is_fp8() and b.dtype.is_fp8():
-            max_num_imprecise_acc = _semantic.builder.options.max_num_imprecise_acc_default
+            max_num_imprecise_acc = _semantic.options.max_num_imprecise_acc_default
         else:
             max_num_imprecise_acc = 0
     else:
@@ -144,8 +150,8 @@ def warpgroup_mma(a, b, acc, *, use_acc=True, precision=None, max_num_imprecise_
     max_num_imprecise_acc = _core._unwrap_if_constexpr(max_num_imprecise_acc)
     is_async = _core._unwrap_if_constexpr(is_async)
 
-    handle = _semantic.builder.create_warpgroup_mma(a.handle, b.handle, acc.handle, use_acc.handle, precision,
-                                                    max_num_imprecise_acc, is_async)
+    handle = ttng.warp_group_dot(a.handle, b.handle, acc.handle, use_c=use_acc.handle, input_precision=precision,
+                                 max_num_imprecise_acc=max_num_imprecise_acc, is_async=is_async)
     tensor_ty = acc.type.tensor_type if isinstance(acc, warpgroup_mma_accumulator) else acc.type
     if is_async:
         return warpgroup_mma_accumulator(handle, tensor_ty)
@@ -166,7 +172,7 @@ def warpgroup_mma_wait(num_outstanding=0, deps=None, _semantic=None):
         raise ValueError("warpgroup_mma_wait deps must be given")
     deps_handles = [x.handle for x in deps] if deps is not None else []
     num_outstanding = _core._unwrap_if_constexpr(num_outstanding)
-    results = _semantic.builder.create_warpgroup_mma_wait(deps_handles, num_outstanding)
+    results = list(defining_op(ttng.warp_group_dot_wait(deps_handles, num_outstanding)).results)
     result_types = [dep.type.tensor_type if isinstance(dep, warpgroup_mma_accumulator) else dep.type for dep in deps]
     results = unflatten_ir_values(results, result_types)
     if len(deps) == 1:

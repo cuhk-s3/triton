@@ -1,9 +1,10 @@
 import math
 
 import triton.experimental.gluon.language as ttgl
+from triton._C.mlir.dialects import ttng_ops as ttng
 from triton.experimental.gluon._runtime import constexpr_function, jit
+from triton.experimental.gluon.language._core import _unwrap_if_constexpr, builtin
 from triton.experimental.gluon.language._layouts import SwizzledSharedLayout
-from triton.experimental.gluon.language._core import builtin, _unwrap_if_constexpr
 
 __all__ = ["allocate_mbarrier", "arrive", "init", "invalidate", "MBarrierLayout", "wait"]
 
@@ -76,7 +77,7 @@ def init(mbarrier, count, _semantic=None):
         count (int): The initial count for the barrier.
     """
     count = _unwrap_if_constexpr(count)
-    _semantic.builder.create_mbarrier_init(mbarrier.handle, count)
+    ttng.init_barrier(mbarrier.handle, count)
 
 
 @builtin
@@ -87,7 +88,7 @@ def invalidate(mbarrier, _semantic=None):
     Args:
         mbarrier (shared_memory_descriptor): The barrier object to invalidate.
     """
-    _semantic.builder.create_mbarrier_inval(mbarrier.handle)
+    ttng.inval_barrier(mbarrier.handle)
 
 
 @builtin
@@ -104,7 +105,7 @@ def wait(mbarrier, phase, pred=True, deps=(), _semantic=None):
     phase = _semantic.to_tensor(phase)
     pred = _semantic.to_tensor(pred)
     deps = [x.handle for x in deps]
-    _semantic.builder.create_mbarrier_wait(mbarrier.handle, phase.handle, pred.handle, deps)
+    ttng.wait_barrier(mbarrier.handle, phase.handle, deps, pred=pred.handle)
 
 
 @builtin
@@ -123,4 +124,4 @@ def arrive(mbarrier, *, pred=True, from_cta=None, _semantic=None):
     multicast_cta = 0
     from_cta = _unwrap_if_constexpr(from_cta)
     pred = _semantic.to_tensor(pred)
-    _semantic.builder.create_mbarrier_arrive(mbarrier.handle, count, pred.handle, from_cta, multicast_cta)
+    ttng.arrive_barrier(mbarrier.handle, count, pred=pred.handle, from_cta=from_cta, multicast_cta=multicast_cta)

@@ -1,14 +1,19 @@
 from __future__ import annotations
-from typing import List, Tuple, TYPE_CHECKING
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, List, Tuple
 
 import triton.experimental.gluon.language._core as ttgl
+from triton._C.libtriton import gluon_ir
+from triton._C.mlir.dialects import amdg_ops as amdg
+from triton._C.mlir.dialects import tt_ops as tt
+from triton.experimental.gluon.language._core import _unwrap_if_constexpr, builtin
 from triton.experimental.gluon.language._layouts import PaddedSharedLayout, SwizzledSharedLayout
-from triton.experimental.gluon.language.amd.cdna5 import PartitionedSharedLayout
-from triton.experimental.gluon.language._core import builtin, _unwrap_if_constexpr
+from ._layouts import PartitionedSharedLayout
+from triton.language import _ir as tlir
 
 if TYPE_CHECKING:
-    from triton._C import ir
+    from triton._C.mlir import ir
     from triton.experimental.gluon.language._core import shared_memory_descriptor
 
 __all__ = [
@@ -29,7 +34,7 @@ class tensor_descriptor_type(ttgl.base_type):
     def __str__(self) -> str:
         return f"tensor_descriptor<{self.block_type}, {self.layout}>"
 
-    def _unflatten_ir(self, handles: List[ir.value], cursor: int) -> Tuple[tensor_descriptor, int]:
+    def _unflatten_ir(self, handles: List[ir.Value], cursor: int) -> Tuple[tensor_descriptor, int]:
         handle = handles[cursor]
         cursor += 1
         shape, cursor = self.shape_type._unflatten_ir(handles, cursor)
@@ -37,18 +42,18 @@ class tensor_descriptor_type(ttgl.base_type):
         value = tensor_descriptor(handle, shape, strides, self)
         return value, cursor
 
-    def _to_ir(self, builder: ir.builder) -> ir.type:
+    def _to_ir(self, options=None) -> ir.Type:
         is_signed = self.block_type.element_ty.is_int_signed()
-        return builder.get_tensor_descriptor_layout_type(
-            self.block_type.to_ir(builder),
+        return tlir.descriptor_type(
+            self.block_type.to_ir(options),
             is_signed,
-            self.layout._to_ir(builder),
+            self.layout._to_ir(),
         )
 
-    def _flatten_ir_types(self, builder: ir.builder, out: List[ir.type]) -> None:
-        out.append(self._to_ir(builder))
-        self.shape_type._flatten_ir_types(builder, out)
-        self.strides_type._flatten_ir_types(builder, out)
+    def _flatten_ir_types(self, options, out: List[ir.Type]) -> None:
+        out.append(self._to_ir(options))
+        self.shape_type._flatten_ir_types(options, out)
+        self.strides_type._flatten_ir_types(options, out)
 
     def mangle(self) -> str:
         return f"TD{self.block_type.mangle()}_{self.shape_type.mangle()}_{self.strides_type.mangle()}_{self.layout.mangle()}TD"
@@ -58,17 +63,17 @@ class tensor_descriptor_type(ttgl.base_type):
 class tensor_descriptor(ttgl.base_value):
     """A descriptor representing a tensor in global memory."""
 
-    handle: ir.value
+    handle: ir.Value
     shape: ttgl.tuple
     strides: ttgl.tuple
     type: tensor_descriptor_type
 
-    def _set_name(self, builder: ir.builder, name: str) -> None:
-        self.handle.set_loc(builder.create_name_loc(name, self.handle.get_loc()))
-        self.shape._set_name(builder, name + ".shape")
-        self.strides._set_name(builder, name + ".stride")
+    def _set_name(self, name: str) -> None:
+        tlir.set_name(self.handle, name)
+        self.shape._set_name(name + ".shape")
+        self.strides._set_name(name + ".stride")
 
-    def _flatten_ir(self, handles: List[ir.value]) -> None:
+    def _flatten_ir(self, handles: List[ir.Value]) -> None:
         handles.append(self.handle)
         self.shape._flatten_ir(handles)
         self.strides._flatten_ir(handles)
@@ -138,8 +143,8 @@ def make_tensor_descriptor(base: ttgl.tensor, shape: List[ttgl.constexpr | ttgl.
     type = tensor_descriptor_type(block_type, shape.type, strides.type, layout)
 
     padding = _semantic._str_to_padding_option("zero")
-    handle = _semantic.builder.create_make_tensor_descriptor(type._to_ir(_semantic.builder), base_handle, shape_handles,
-                                                             stride_handles, padding)
+    handle = tt.make_tensor_descriptor(type._to_ir(_semantic.options), base_handle, shape_handles, stride_handles,
+                                       padding=padding)
 
     return tensor_descriptor(handle, shape, strides, type)
 
@@ -230,12 +235,12 @@ def update_tensor_descriptor(desc: tensor_descriptor, add_offsets: List[ttgl.con
             raise ValueError(f"set_bounds must have length {rank} (descriptor rank), got {len(set_bounds)}")
         set_bounds_handles = _semantic._convert_to_ir_values(set_bounds, require_i64=False)
 
-    pred_handle = ttgl.ir.value()
+    pred_handle = None
     if pred is not None:
         pred_handle = _handle_i32_pred(pred, _semantic).handle
 
-    new_handle = _semantic.builder.create_update_tensor_descriptor(desc.handle, add_offset_handles, set_bounds_handles,
-                                                                   pred_handle, bool(clamp_bounds))
+    new_handle = amdg.update_tensor_descriptor(desc.handle, add_offset_handles, set_bounds_handles, pred=pred_handle,
+                                               clamp_bounds=bool(clamp_bounds))
     # Rebuild shape/strides tuples so the returned descriptor's tuple objects
     # don't alias the original's (the frontend's SSA tracking assumes distinct
     # tuples per descriptor value).
@@ -283,15 +288,15 @@ def async_load(src: tensor_descriptor, offsets: List[ttgl.constexpr | ttgl.tenso
         src = update_tensor_descriptor(src, pred=pred, _semantic=_semantic)
 
     mbarrier = _unwrap_if_constexpr(mbarrier)
-    mbarrier_handle = mbarrier.handle if mbarrier is not None else ttgl.ir.value()
+    mbarrier_handle = mbarrier.handle if mbarrier is not None else None
     cache_modifier = _semantic._str_to_load_cache_modifier(cache_modifier)
 
     warp_used_hint = _unwrap_if_constexpr(warp_used_hint)
     if warp_used_hint is not None:
         warp_used_hint = int(warp_used_hint)
 
-    _semantic.builder.create_async_tdm_copy_global_to_local(src.handle, dest.handle, mbarrier_handle, cache_modifier,
-                                                            warp_used_hint)
+    amdg.async_tdm_copy_global_to_local(src.handle, dest.handle, barrier=mbarrier_handle, cache=cache_modifier,
+                                        warp_used_hint=warp_used_hint)
 
 
 @builtin
@@ -344,8 +349,7 @@ def async_load_fused(members: List[Tuple[tensor_descriptor, shared_memory_descri
         warp_used_hints.append(int(warp_used_hint))
 
     cache_modifier = _semantic._str_to_load_cache_modifier(cache_modifier)
-    _semantic.builder.create_async_tdm_fused_copy_global_to_local(desc_handles, dest_handles, warp_used_hints,
-                                                                  cache_modifier)
+    amdg.async_tdm_fused_copy_global_to_local(desc_handles, dest_handles, warp_used_hints, cache=cache_modifier)
 
 
 @builtin
@@ -370,9 +374,9 @@ def async_store(dest: tensor_descriptor, offsets: List[ttgl.constexpr | ttgl.ten
         dest = update_tensor_descriptor(dest, add_offsets=offsets, clamp_bounds=True, _semantic=_semantic)
 
     mbarrier = _unwrap_if_constexpr(mbarrier)
-    mbarrier_handle = mbarrier.handle if mbarrier is not None else ttgl.ir.value()
+    mbarrier_handle = mbarrier.handle if mbarrier is not None else None
     cache_modifier = _semantic._str_to_store_cache_modifier(cache_modifier)
-    _semantic.builder.create_async_tdm_copy_local_to_global(dest.handle, src.handle, mbarrier_handle, cache_modifier)
+    amdg.async_tdm_copy_local_to_global(dest.handle, src.handle, barrier=mbarrier_handle, cache=cache_modifier)
 
 
 @builtin
@@ -383,7 +387,7 @@ def async_wait(num_outstanding=0, _semantic=None) -> None:
         num_outstanding (int): number of outstanding async tensor operations to wait for.
     """
     num_outstanding = _unwrap_if_constexpr(num_outstanding)
-    _semantic.builder.create_async_tdm_wait(num_outstanding)
+    amdg.AsyncTDMWait([], num_outstanding)
 
 
 @builtin
@@ -419,9 +423,9 @@ def async_scatter(desc: tensor_descriptor, dst_row_indices: ttgl.tensor, src: sh
     assert src_ndim == 2, f"TDM scatter src must be 2D, got {src_ndim}D"
 
     mbarrier = _unwrap_if_constexpr(mbarrier)
-    mbarrier_handle = mbarrier.handle if mbarrier is not None else ttgl.ir.value()
+    mbarrier_handle = mbarrier.handle if mbarrier is not None else None
 
-    _semantic.builder.create_async_tdm_scatter(desc.handle, dst_row_indices.handle, src.handle, mbarrier_handle)
+    amdg.async_tdm_scatter(desc.handle, dst_row_indices.handle, src.handle, barrier=mbarrier_handle)
 
 
 @builtin
@@ -458,9 +462,9 @@ def async_gather(desc: tensor_descriptor, src_row_indices: ttgl.tensor, dst: sha
     assert dst_ndim == 2, f"TDM gather dst must be 2D, got {dst_ndim}D"
 
     mbarrier = _unwrap_if_constexpr(mbarrier)
-    mbarrier_handle = mbarrier.handle if mbarrier is not None else ttgl.ir.value()
+    mbarrier_handle = mbarrier.handle if mbarrier is not None else None
 
-    _semantic.builder.create_async_tdm_gather(desc.handle, src_row_indices.handle, dst.handle, mbarrier_handle)
+    amdg.async_tdm_gather(desc.handle, src_row_indices.handle, dst.handle, barrier=mbarrier_handle)
 
 
 @builtin
@@ -482,7 +486,7 @@ def prefetch(src: tensor_descriptor, offsets: List[ttgl.constexpr | ttgl.tensor]
     pred = _semantic.to_tensor(pred)
     pred_handle = pred.handle
     speculative = _unwrap_if_constexpr(speculative)
-    _semantic.builder.create_tdm_prefetch(src.handle, offset_handles, pred_handle, speculative, False)
+    amdg.tdm_prefetch(src.handle, offset_handles, pred_handle, speculative, return_offsets=False)
 
 
 @builtin
@@ -493,9 +497,9 @@ def _test_prefetch_with_offsets(src: tensor_descriptor, offsets: List[ttgl.const
     pred = _semantic.to_tensor(pred)
     pred_handle = pred.handle
     speculative = _unwrap_if_constexpr(speculative)
-    handle = _semantic.builder.create_tdm_prefetch(src.handle, offset_handles, pred_handle, speculative, True)
-    shape = _semantic.builder.get_shape_from_tensor(handle)
-    layout = _semantic.builder.get_gluon_layout_from_tensor(handle)
+    handle = amdg.tdm_prefetch(src.handle, offset_handles, pred_handle, speculative, return_offsets=True)
+    shape = list(handle.type.shape)
+    layout = gluon_ir.get_gluon_layout_from_tensor(False, handle)
     ret_ty = ttgl.distributed_type(ttgl.int64, shape, layout)
     tensor = ttgl.tensor(handle, ret_ty)
     return tensor

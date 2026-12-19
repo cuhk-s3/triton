@@ -1,5 +1,7 @@
-from ..ampere.mbarrier import MBarrierLayout, allocate_mbarrier, init, invalidate, wait
+from triton._C.mlir.dialects import ttng_ops as ttng
+
 from ..._core import _unwrap_if_constexpr, builtin
+from ..ampere.mbarrier import MBarrierLayout, allocate_mbarrier, init, invalidate, wait
 
 __all__ = [
     "allocate_mbarrier",
@@ -28,7 +30,7 @@ def expect(mbarrier, bytes_per_cta=None, pred=True, *, from_cta=None, _semantic=
     bytes_per_cta = _unwrap_if_constexpr(bytes_per_cta)
     from_cta = _unwrap_if_constexpr(from_cta)
     pred = _semantic.to_tensor(pred)
-    _semantic.builder.create_mbarrier_expect(mbarrier.handle, bytes_per_cta, pred.handle, from_cta)
+    ttng.barrier_expect(mbarrier.handle, bytes_per_cta, pred.handle, from_cta=from_cta)
 
 
 @builtin
@@ -48,4 +50,4 @@ def arrive(mbarrier, *, count=1, pred=True, from_cta=None, _semantic=None):
     multicast_cta = 0
     from_cta = _unwrap_if_constexpr(from_cta)
     pred = _semantic.to_tensor(pred)
-    _semantic.builder.create_mbarrier_arrive(mbarrier.handle, count, pred.handle, from_cta, multicast_cta)
+    ttng.arrive_barrier(mbarrier.handle, count, pred=pred.handle, from_cta=from_cta, multicast_cta=multicast_cta)

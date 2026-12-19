@@ -1,16 +1,15 @@
+from triton._C.libtriton import gluon_ir
+from triton._C.mlir import ir
 from triton.runtime.jit import constexpr_function
-from triton._C.libtriton.gluon_ir import (
-    get_amd_mfma_scale_layout as _get_mfma_scale_layout,
-    compute_amd_efficient_padded_shared_layout as _compute_efficient_padded_shared_layout,
-)
 
-from ..._core import builtin, int8, uint8, _unwrap_if_constexpr
+from ..._core import _unwrap_if_constexpr, builtin, int8, uint8
+from ..._ir import layout_context
 from ..._layouts import DotOperandLayout
 from .._layouts import AMDMFMALayout
 from .._ops import _load_shared_fp4_repacked, _mma_scaled, _scaled_upcast, scaled_downcast
-from ..cdna3 import _buffer_atomic_rmw_impl, _check_cd_regclass, _set_cd_regclass
 from ..cdna3 import *  # NOQA: F403
 from ..cdna3 import __all__ as __cdna3_all
+from ..cdna3 import _buffer_atomic_rmw_impl, _check_cd_regclass, _set_cd_regclass
 from . import async_copy
 
 __all__ = [
@@ -104,8 +103,9 @@ def load_shared_fp4_repacked(mem_desc, layout, _semantic=None):
     return _load_shared_fp4_repacked(mem_desc, layout, _semantic, parent_type=AMDMFMALayout)
 
 
-def _get_mfma_scale_layout_impl(*args, **kwargs):
-    return _get_mfma_scale_layout(*args, **kwargs)
+def _get_mfma_scale_layout_impl(layout, shape):
+    with layout_context():
+        return gluon_ir.get_amd_mfma_scale_layout(layout._to_ir(), shape)
 
 
 _get_mfma_scale_layout_impl.__triton_builtin__ = True
@@ -123,17 +123,17 @@ def get_mfma_scale_layout(dot_operand_layout, shape, scale_factor=32):
         DistributedLinearLayout: The scale layout.
     """
     assert scale_factor == 32, "Only scale factor 32 is supported for CDNA4 Scaled MFMA"
-    op_idx = dot_operand_layout.operand_index
-    parent = dot_operand_layout.parent
-    assert isinstance(parent, AMDMFMALayout), "Expected parent to be an instance of AMDMFMALayout"
-    mdim = parent.instr_shape[0]
-    tiles_per_warp = parent.tiles_per_warp
-    warps_per_cta = parent.warps_per_cta
-    return _get_mfma_scale_layout_impl(op_idx, shape, mdim, tiles_per_warp, warps_per_cta)
+    assert isinstance(dot_operand_layout.parent, AMDMFMALayout), "Expected parent to be an instance of AMDMFMALayout"
+    return _get_mfma_scale_layout_impl(dot_operand_layout, shape)
 
 
-def _compute_efficient_padded_shared_layout_impl(*args, **kwargs):
-    return _compute_efficient_padded_shared_layout(*args, **kwargs)
+def _compute_efficient_padded_shared_layout_impl(layout, shape, bitwidth, is_k_contig):
+    if bitwidth not in (4, 8, 16):
+        return None
+    with layout_context():
+        element = ir.IntegerType.get_signless(bitwidth)
+        source = ir.RankedTensorType.get(shape, element, layout._to_ir())
+        return gluon_ir.compute_amd_efficient_padded_shared_layout(source, is_k_contig)
 
 
 _compute_efficient_padded_shared_layout_impl.__triton_builtin__ = True
@@ -166,20 +166,8 @@ def compute_efficient_padded_shared_layout(dot_operand_layout, shape, dtype, is_
         "Expected dot operand's parent to be an AMDMFMALayout"
     assert parent.version == 4, \
         "compute_efficient_padded_shared_layout only supports MFMA v4 (CDNA4)"
-    return _compute_efficient_padded_shared_layout_impl(
-        dot_operand_layout.operand_index,
-        dot_operand_layout.k_width,
-        parent.version,
-        list(parent.warps_per_cta),
-        list(parent.instr_shape),
-        parent.transposed,
-        list(parent.tiles_per_warp),
-        parent.element_bitwidth,
-        list(parent.cga_layout),
-        list(shape),
-        dtype.primitive_bitwidth,
-        is_k_contig,
-    )
+    return _compute_efficient_padded_shared_layout_impl(dot_operand_layout, list(shape), dtype.primitive_bitwidth,
+                                                        is_k_contig)
 
 
 """

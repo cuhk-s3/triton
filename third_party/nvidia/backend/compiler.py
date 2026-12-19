@@ -1,4 +1,4 @@
-from triton.backends.compiler import BaseBackend, GPUTarget, Language, enable_debug, load_dialects, source_diagnostics
+from triton.backends.compiler import BaseBackend, GPUTarget, Language, enable_debug, load_dialects, source_diagnostics, module_int
 from triton._C.mlir.passmanager import PassManager
 from triton._C.libtriton import ir, llvm, nvidia
 from triton import knobs
@@ -265,7 +265,7 @@ class CUDABackend(BaseBackend):
         )
 
     def get_codegen_implementation(self, options):
-        import triton.language.extra.cuda as cuda
+        from triton.language.extra import cuda
         capability = int(self._parse_arch(options.arch))
         codegen_fns = {
             "convert_custom_types":
@@ -299,7 +299,8 @@ class CUDABackend(BaseBackend):
     def make_ttgir(mod, metadata, opt, capability):
         # Set maxnreg on all kernels, if it was provided.
         if opt.maxnreg is not None:
-            mod.set_attr("ttg.maxnreg", ir.builder(mod.context).get_int32_attr(opt.maxnreg))
+            from triton.language._ir import i32_attr
+            mod.operation.attributes["ttg.maxnreg"] = i32_attr(opt.maxnreg, context=mod.context)
 
         pm = PassManager(context=mod.context)
         dump_enabled = enable_debug(pm, mod.context)
@@ -365,7 +366,7 @@ class CUDABackend(BaseBackend):
         ir.enable_reproducer(pm, mod, 'make_ttgir')
         with source_diagnostics(mod.context):
             pm.run(mod.operation)
-        metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
+        metadata["tensordesc_meta"] = ir.get_tensordesc_metadata(mod)
         return mod
 
     def gluon_to_ttgir(self, src, metadata, options, capability):
@@ -387,7 +388,7 @@ class CUDABackend(BaseBackend):
         ir.enable_reproducer(pm, mod, 'gluon_to_ttgir')
         with source_diagnostics(mod.context):
             pm.run(mod.operation)
-        metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
+        metadata["tensordesc_meta"] = ir.get_tensordesc_metadata(mod)
         return mod
 
     def make_llir(self, src, metadata, options, capability):
@@ -498,15 +499,15 @@ class CUDABackend(BaseBackend):
 
         # Get some metadata
         # warp-specialization mutates num_warps
-        total_num_warps = src.get_int_attr("ttg.total-num-warps")
+        total_num_warps = module_int(src, "ttg.total-num-warps")
         if total_num_warps is not None:
             metadata["num_warps"] = total_num_warps
-        metadata["shared"] = src.get_int_attr("ttg.shared")
-        metadata["tmem_size"] = src.get_int_attr("ttg.tensor_memory_size")
-        metadata["global_scratch_size"] = src.get_int_attr("ttg.global_scratch_memory_size") or 0
-        metadata["global_scratch_align"] = src.get_int_attr("ttg.global_scratch_memory_alignment") or 1
-        metadata["profile_scratch_size"] = src.get_int_attr("ttg.profile_scratch_memory_size") or 0
-        metadata["profile_scratch_align"] = src.get_int_attr("ttg.profile_scratch_memory_alignment") or 1
+        metadata["shared"] = module_int(src, "ttg.shared")
+        metadata["tmem_size"] = module_int(src, "ttg.tensor_memory_size")
+        metadata["global_scratch_size"] = module_int(src, "ttg.global_scratch_memory_size") or 0
+        metadata["global_scratch_align"] = module_int(src, "ttg.global_scratch_memory_alignment") or 1
+        metadata["profile_scratch_size"] = module_int(src, "ttg.profile_scratch_memory_size") or 0
+        metadata["profile_scratch_align"] = module_int(src, "ttg.profile_scratch_memory_alignment") or 1
 
         # Add Triton and LLVM versions to the dumped IR.
         if knobs.compilation.dump_ir:

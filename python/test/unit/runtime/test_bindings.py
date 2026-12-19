@@ -1,6 +1,6 @@
 import triton
 import triton.language as tl
-from triton._C.mlir.ir import Context
+from triton._C.mlir.ir import Context, DenseIntElementsAttr, WalkResult
 
 import torch
 import math
@@ -56,36 +56,34 @@ def test_module_walk(device):
     """
 
     def walk_fn(op):
-        name = op.get_name()
-        for i in range(op.get_num_results()):
-            op.get_result(i).id()
-        for i in range(op.get_num_operands()):
-            op.get_operand(i).id()
-        for i in range(op.get_num_regions()):
-            op.get_region(i).id()
-        block = op.get_block()
-        if block is not None:
-            block.id()
-            for i in range(block.get_num_arguments()):
-                block.get_argument(i)
+        name = op.name
+        for value in (*op.results, *op.operands):
+            hash(value)
+        for region in op.regions:
+            hash(region)
+        if name != "builtin.module":
+            block = op.block
+            hash(block)
+            for arg in block.arguments:
+                hash(arg)
         if name == "tt.func":
-            op.get_str_attr("sym_name")
+            assert op.attributes["sym_name"].value
         if name == "tt.call":
-            op.get_flat_symbol_ref_attr("callee")
+            assert op.attributes["callee"].value
         if name == "tt.make_range":
-            assert 0 == op.get_int_attr("start")
-            assert _BLOCK_SIZE == op.get_int_attr("end")
+            assert 0 == op.attributes["start"].value
+            assert _BLOCK_SIZE == op.attributes["end"].value
         if name == "arith.constant":
-            val = op.get_constant_value()
-            assert isinstance(val, int)
+            attr = op.attributes["value"]
+            if isinstance(attr, DenseIntElementsAttr):
+                attr = attr.get_splat_value()
+            assert isinstance(attr.value, int)
         if name == "tt.expand_dims":
-            shape = op.get_result(0).get_shape()
-            assert shape == [1, _BLOCK_SIZE]
+            assert op.result.type.shape == [1, _BLOCK_SIZE]
         if name == "tt.reshape":
-            in_shape = op.get_operand(0).get_shape()
-            out_shape = op.get_result(0).get_shape()
-            assert in_shape == [1, _BLOCK_SIZE]
-            assert out_shape == [_BLOCK_SIZE]
+            assert op.operands[0].type.shape == [1, _BLOCK_SIZE]
+            assert op.result.type.shape == [_BLOCK_SIZE]
+        return WalkResult.ADVANCE
 
     kernel = add_kernel
     args = [
@@ -113,7 +111,7 @@ def test_module_walk(device):
     backend.load_dialects(context)
 
     ttir_module = src.make_ir(target, options, codegen_fns, module_map, context)
-    ttir_module.walk(walk_fn)
+    ttir_module.operation.walk(walk_fn)
 
 
 def test_python_func_in_visit_call(device):

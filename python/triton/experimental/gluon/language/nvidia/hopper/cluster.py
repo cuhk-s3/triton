@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from triton.experimental.gluon.language._core import builtin, _unwrap_if_constexpr
+from triton._C.mlir.dialects import ttng_ops as ttng
+from triton.experimental.gluon.language._core import _unwrap_if_constexpr, builtin
 
 __all__ = ["barrier"]
 
@@ -15,4 +16,4 @@ def barrier(relaxed: bool = False, _semantic=None):
             False.
     """
     relaxed = _unwrap_if_constexpr(relaxed)
-    _semantic.builder.create_cluster_barrier(relaxed)
+    ttng.cluster_barrier(relaxed=relaxed)

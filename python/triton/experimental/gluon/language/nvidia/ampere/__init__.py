@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 from triton import knobs
-from triton.language.core import constexpr_type
 from triton.experimental.gluon.language import _core as ttgl
+from triton.experimental.gluon.language import _ir as ir
 from triton.experimental.gluon.language._layouts import DotOperandLayout, NVMMADistributedLayout
-from ..._core import builtin, _unwrap_if_constexpr
+from triton.language.core import constexpr_type
+
+from ..._core import _unwrap_if_constexpr, builtin
 from . import async_copy, mbarrier
 
 __all__ = ["CachePolicy", "FractionalEvictionPolicy", "async_copy", "mbarrier", "mma_v2"]
@@ -97,12 +99,11 @@ class CachePolicy:
         l2_prefetch_size = self.l2_prefetch_size or "none"
         return f"CP_{cache_modifier}_{l1}_{l2}_{l2_prefetch_size}_CP"
 
-    def _to_ir(self, builder):
+    def _to_ir(self):
         if self.l2 is None:
-            return builder.get_nvidia_cache_policy(self.cache_modifier, self.l1, None, None, None,
-                                                   self.l2_prefetch_size)
-        return builder.get_nvidia_cache_policy(self.cache_modifier, self.l1, self.l2.primary, self.l2.secondary,
-                                               float(self.l2.fraction), self.l2_prefetch_size)
+            return ir.nvidia_cache_policy(self.cache_modifier, self.l1, None, None, None, self.l2_prefetch_size)
+        return ir.nvidia_cache_policy(self.cache_modifier, self.l1, self.l2.primary, self.l2.secondary,
+                                      float(self.l2.fraction), self.l2_prefetch_size)
 
 
 @builtin

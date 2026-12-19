@@ -1,6 +1,6 @@
 from triton.language import core as tl
 from triton.language.core import builtin
-from triton._C.libtriton import proton as triton_proton
+from triton._C.mlir.dialects import proton_ops
 from triton.language.semantic import TritonSemantic
 from triton.experimental.gluon.language._semantic import GluonSemantic
 
@@ -30,8 +30,8 @@ class _EventType(tl.base_type):
     def _unflatten_ir(self, handles, cursor):
         return Event(handles[cursor]), cursor + 1
 
-    def _flatten_ir_types(self, builder, out):
-        tl.int32._flatten_ir_types(builder, out)
+    def _flatten_ir_types(self, options, out):
+        tl.int32._flatten_ir_types(options, out)
 
     def __eq__(self, other):
         return isinstance(other, _EventType)
@@ -63,8 +63,9 @@ class Event(tl.base_value):
     def _flatten_ir(self, handles):
         handles.append(self.handle)
 
-    def _set_name(self, builder, name):
-        self.handle.set_loc(builder.create_name_loc(name, self.handle.get_loc()))
+    def _set_name(self, name):
+        from triton.language._ir import set_name
+        set_name(self.handle, name)
 
 
 def _check_supported_semantic(semantic):
@@ -87,7 +88,7 @@ def record(is_start: tl.constexpr, scope_name: tl.constexpr, semantic):
     _check_supported_semantic(semantic)
     is_start = tl._unwrap_if_constexpr(is_start)
     scope_name = tl._unwrap_if_constexpr(scope_name)
-    triton_proton.create_proton_record(semantic.builder, is_start, scope_name)
+    proton_ops.record(scope_name, is_start=is_start)
 
 
 @builtin
@@ -106,7 +107,7 @@ def allocate_event(name: tl.constexpr, _semantic=None):
         return Event(handle=None)
     _check_supported_semantic(_semantic)
     name = tl._unwrap_if_constexpr(name)
-    handle = triton_proton.create_proton_allocate_event(_semantic.builder, name)
+    handle = proton_ops.allocate_event(name)
     return Event(handle)
 
 
@@ -117,7 +118,7 @@ def record_event(event, is_start: tl.constexpr, _semantic=None):
     if not isinstance(event, Event):
         raise TypeError("expected an event returned by allocate_event")
     is_start = tl._unwrap_if_constexpr(is_start)
-    triton_proton.create_proton_event(_semantic.builder, is_start, event.handle)
+    proton_ops.event(event.handle, is_start=is_start)
 
 
 @builtin

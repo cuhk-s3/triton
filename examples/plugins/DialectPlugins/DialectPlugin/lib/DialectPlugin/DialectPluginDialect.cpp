@@ -52,15 +52,6 @@ static void registerTritonPluginDialect(DialectRegistry *registry) {
   mlir::triton::plugin::registerpluginPasses();
 }
 
-static void addTritonPluginCustomOp(TritonOpBuilder &self,
-                                    std::vector<mlir::Value> &operands) {
-  ::mlir::Value &dst = operands[0];
-  ::mlir::Value &src = operands[1];
-
-  dst = self.create<arith::AddFOp>(src, src);
-  operands[0] = dst;
-}
-
 TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
   static plugin::PassInfo pass = {PASS_NAME, VERSION, addTritonPluginPass,
                                   registerTritonPluginPass};
@@ -68,16 +59,12 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
   static plugin::DialectInfo dialect = {DIALECT_NAME, VERSION,
                                         registerTritonPluginDialect};
   static plugin::DialectInfo dialects[] = {dialect};
-  static plugin::OpInfo op = {"custom_op", addTritonPluginCustomOp};
-  static plugin::OpInfo ops[] = {op};
   static plugin::PluginInfo info = {TRITON_PLUGIN_API_VERSION,
                                     PLUGIN_NAME,
                                     VERSION,
                                     passes,
                                     1,
                                     dialects,
-                                    1,
-                                    ops,
                                     1,
                                     TRITON_VERSION};
   return &info;

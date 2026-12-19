@@ -6731,7 +6731,7 @@ def test_tma_cache_policy_ptx(target, rank, kind, multicast, policy, expected, t
     mod = run_parser(tma_cache_policy_kernel,
                      *make_args(desc, False, policy, kind, multicast, num_ctas=2 if multicast else 1), target=target)
     source = tmp_path / "tma_cache_policy.glir"
-    source.write_text(mod.str_nodebug())
+    source.write_text(mod.operation.get_asm())
     compiled = triton.compile(str(source), target=target)
     ptx = compiled.asm["ptx"]
     assert compiled.asm["cubin"]

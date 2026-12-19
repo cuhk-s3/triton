@@ -1,6 +1,11 @@
-from ..._core import ir, builtin, _unwrap_if_constexpr, _normalize_cache_policy
-from ..._semantic import _check
+from triton._C.mlir.ir import BoolAttr
+from triton._C.mlir.dialects import amdg_ops as amdg
+from triton._C.mlir.dialects import ttg_ops as ttg
+from triton.experimental.gluon.language import _ir as ir
+
+from ..._core import _normalize_cache_policy, _unwrap_if_constexpr, builtin
 from ..._layouts import DistributedLayout
+from ..._semantic import _check
 from ..cdna3 import _verify_buffer_ops
 
 __all__ = [
@@ -69,12 +74,12 @@ def global_load_to_shared(dest, ptr, mask=None, other=None, cache_modifier="", _
         other = _semantic.cast(other, ptr.dtype.element_ty)
         ptr, other = _semantic.broadcast_impl_value(ptr, other)
 
-    mask_handle = mask.handle if mask is not None else ir.value()
-    other_handle = other.handle if other is not None else ir.value()
+    mask_handle = mask.handle if mask is not None else None
+    other_handle = other.handle if other is not None else None
     cache_policy = _normalize_cache_policy(None, cache_modifier, None)
-    cache_policy = cache_policy._to_ir(_semantic.builder)
-    _semantic.builder.create_async_copy_global_to_local(dest.handle, ptr.handle, mask_handle, other_handle,
-                                                        cache_policy, False)
+    cache_policy = cache_policy._to_ir()
+    ttg.async_copy_global_to_local(ptr.handle, dest.handle, mask=mask_handle, other=other_handle,
+                                   cache_policy=cache_policy, is_volatile=False, contiguity=1)
 
 
 @builtin
@@ -134,13 +139,13 @@ def buffer_load_to_shared(dest, ptr, offsets, mask=None, other=None, cache_modif
         other = _semantic.cast(other, ptr.type.scalar.element_ty)
         offsets, other = _semantic.broadcast_impl_value(offsets, other)
 
-    mask = mask.handle if mask is not None else ir.value()
-    other = other.handle if other is not None else ir.value()
-    stride = ir.value()
+    mask = mask.handle if mask is not None else None
+    other = other.handle if other is not None else None
+    stride = None
     cache_modifier = _semantic._str_to_load_cache_modifier(cache_modifier)
 
-    _semantic.builder.create_buffer_load_to_local(dest.handle, ptr.handle, offsets.handle, mask, other, stride,
-                                                  cache_modifier)
+    amdg.buffer_load_to_local(dest.handle, ptr.handle, offsets.handle, mask=mask, other=other, stride=stride,
+                              cache_policy=ir.cache_policy(cache_modifier))
 
 
 @builtin
@@ -150,7 +155,7 @@ def commit_group(_semantic=None):
 
     This finalizes a set of async copy operations which can be waited upon via :func:`wait_group`.
     """
-    _semantic.builder.create_async_commit_group()
+    ttg.async_commit_group([])
 
 
 @builtin
@@ -166,7 +171,7 @@ def wait_group(num_outstanding=0, _semantic=None):
         num_outstanding (int): The number of outstanding commit groups to wait for. Defaults to 0.
     """
     num_outstanding = _unwrap_if_constexpr(num_outstanding)
-    _semantic.builder.create_async_wait_group(num_outstanding)
+    ttg.async_wait([], num_outstanding)
 
 
 @builtin
@@ -187,5 +192,5 @@ def load_shared_relaxed(smem, layout, _semantic=None):
 
     layout = _unwrap_if_constexpr(layout)
     ret = _semantic.shared_load(smem, layout)
-    ret.handle.set_attr(SYNCED_VIA_WAIT_ATTR_NAME, _semantic.builder.get_bool_attr(True))
+    ret.handle.owner.attributes[SYNCED_VIA_WAIT_ATTR_NAME] = BoolAttr.get(True)
     return ret

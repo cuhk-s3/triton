@@ -74,8 +74,6 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
                                     1,
                                     nullptr,
                                     0,
-                                    nullptr,
-                                    0,
                                     TRITON_VERSION};
   return &info;
 }

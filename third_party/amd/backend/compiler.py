@@ -1,4 +1,4 @@
-from triton.backends.compiler import BaseBackend, GPUTarget, Language, enable_debug, load_dialects, source_diagnostics
+from triton.backends.compiler import BaseBackend, GPUTarget, Language, enable_debug, load_dialects, source_diagnostics, module_int
 from triton._C.mlir.passmanager import PassManager
 from triton._C.libtriton import ir, llvm, amd
 from triton import knobs
@@ -509,7 +509,7 @@ class HIPBackend(BaseBackend):
         ir.enable_reproducer(pm, mod, 'make_ttgir')
         with source_diagnostics(mod.context):
             pm.run(mod.operation)
-        metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
+        metadata["tensordesc_meta"] = ir.get_tensordesc_metadata(mod)
         return mod
 
     @staticmethod
@@ -532,7 +532,7 @@ class HIPBackend(BaseBackend):
         ir.enable_reproducer(pm, mod, 'gluon_to_ttgir')
         with source_diagnostics(mod.context):
             pm.run(mod.operation)
-        metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
+        metadata["tensordesc_meta"] = ir.get_tensordesc_metadata(mod)
         return mod
 
     @staticmethod
@@ -646,7 +646,7 @@ class HIPBackend(BaseBackend):
         kernel_fn.add_fn_attr("amdgpu-cluster-dims", f"{cluster_dim},1,1")
         # warp-specialization mutates num_warps
         total_warps_num = options.num_warps
-        total_num_warps = src.get_int_attr("ttg.total-num-warps")
+        total_num_warps = module_int(src, "ttg.total-num-warps")
         if total_num_warps is not None:
             total_warps_num = total_num_warps
         kernel_fn.add_fn_attr("amdgpu-flat-work-group-size", f"1,{total_warps_num*options.warp_size}")
@@ -726,11 +726,11 @@ class HIPBackend(BaseBackend):
 
         # Get some metadata
         metadata["num_warps"] = total_warps_num
-        metadata["shared"] = src.get_int_attr("ttg.shared")
-        metadata["global_scratch_size"] = src.get_int_attr("ttg.global_scratch_memory_size")
-        metadata["global_scratch_align"] = src.get_int_attr("ttg.global_scratch_memory_alignment")
-        metadata["profile_scratch_size"] = src.get_int_attr("ttg.profile_scratch_memory_size") or 0
-        metadata["profile_scratch_align"] = src.get_int_attr("ttg.profile_scratch_memory_alignment") or 1
+        metadata["shared"] = module_int(src, "ttg.shared")
+        metadata["global_scratch_size"] = module_int(src, "ttg.global_scratch_memory_size")
+        metadata["global_scratch_align"] = module_int(src, "ttg.global_scratch_memory_alignment")
+        metadata["profile_scratch_size"] = module_int(src, "ttg.profile_scratch_memory_size") or 0
+        metadata["profile_scratch_align"] = module_int(src, "ttg.profile_scratch_memory_alignment") or 1
 
         amd.cleanup_bitcode_metadata(llvm_mod)
         # Add Triton and LLVM versions to the dumped IR.

@@ -2,10 +2,9 @@ from __future__ import annotations
 import hashlib
 import json
 from .._C.libtriton import get_cache_invalidating_env_vars, ir
-from .._C.mlir.ir import Context
+from .._C.mlir.ir import Context, Module, FunctionType
 from ..backends import backends
-from ..backends.compiler import Language
-from ..backends.compiler import BaseBackend, GPUTarget
+from ..backends.compiler import BaseBackend, GPUTarget, Language, module_int
 from .. import __version__, knobs
 from ..runtime.autotuner import OutOfResources
 from ..runtime.cache import get_cache_manager, get_dump_manager, get_override_manager, get_cache_key
@@ -104,26 +103,38 @@ class IRSource:
             types = re.findall(arg_type_pattern[self.ext], signature)
             self.signature = {k: convert_type_repr(ty) for k, ty in enumerate(types)}
         else:
-            self.module = ir.parse_mlir_module(self.path, context)
-            fn_name = self.module.get_entry_func_name()
-            self.name = "@" + fn_name
-            funcOp = self.module.get_function(fn_name)
-            func_ty = self.module.get_function_signature(funcOp)
-            self.signature = {k: ty for k, ty in enumerate(func_ty)}
+            self.module = Module.parseFile(str(path), context)
+            # MLIR symbols default to public visibility when the attribute is absent.
+            entry = next((op for op in self.module.body.operations if op.operation.name == "tt.func" and (
+                "sym_visibility" not in op.attributes or op.attributes["sym_visibility"].value == "public")), None)
+            if entry is None:
+                raise ValueError(f"No public Triton function in {path}")
+            self.name = "@" + entry.attributes["sym_name"].value
+            attrs = entry.attributes
+            fn_ty = FunctionType(attrs["function_type"].value)
+            self.signature = {}
+            for i, ty in enumerate(fn_ty.inputs):
+                if "arg_attrs" in attrs and "tt.nv_tma_desc" in attrs["arg_attrs"][i]:
+                    self.signature[i] = "nvTmaDesc"
+                else:
+                    text = str(ty)
+                    if text.startswith("!tt.ptr<"):
+                        pointee = text[len("!tt.ptr<"):-1].split(', "', 1)[0]
+                        text = "*" + pointee
+                    self.signature[i] = text
 
     def hash(self):
         return hashlib.sha256(f"{self.ext}-{self.src}".encode("utf-8")).hexdigest()
 
     def make_ir(self, target: GPUTarget, options, codegen_fns, module_map, context):
-        self.module.context = context
         return self.module
 
     def parse_options(self):
         if self.ext in ("glir", "ttgir"):
-            num_warps = self.module.get_int_attr("ttg.num-warps")
+            num_warps = module_int(self.module, "ttg.num-warps")
             assert num_warps is not None, "Unable to parse ttg.num-warps attribute"
             options = {'num_warps': num_warps}
-            num_ctas = self.module.get_int_attr("ttg.num-ctas")
+            num_ctas = module_int(self.module, "ttg.num-ctas")
             if num_ctas is not None:
                 options['num_ctas'] = num_ctas
             return options
@@ -135,11 +146,15 @@ def max_shared_mem(device):
     return driver.active.utils.get_device_properties(device)["max_shared_mem"]
 
 
+def _serialize(module):
+    if isinstance(module, Module):
+        return module.operation.get_asm(enable_debug_info=True, use_name_loc_as_prefix=True)
+    return module
+
+
 def parse(full_name, ext, context):
     if ext in ("ttir", "glir", "ttgir"):
-        module = ir.parse_mlir_module(full_name, context)
-        module.context = context
-        return module
+        return Module.parseFile(str(full_name), context)
     if ext == "llir" or ext == "ptx" or ext == "amdgcn":
         return Path(full_name).read_text()
     if ext == "cubin" or ext == "hsaco":
@@ -309,14 +324,14 @@ def compile(src, target=None, options=None, _env_vars=None):
 
     if ir_source:
         ir_filename = f"{file_name}.{src.ext}"
-        metadata_group[ir_filename] = fn_cache_manager.put(module, ir_filename)
+        metadata_group[ir_filename] = fn_cache_manager.put(_serialize(module), ir_filename)
     else:
         ir_filename = f"{file_name}.source"
-        metadata_group[ir_filename] = fn_cache_manager.put(module, ir_filename)
+        metadata_group[ir_filename] = fn_cache_manager.put(_serialize(module), ir_filename)
 
     use_ir_loc = knobs.compilation.use_ir_loc
     if ir_source and use_ir_loc:
-        module.create_location_snapshot(src.path)
+        ir.create_location_snapshot(module, src.path)
         print(f"Creating new locations for {src.path}")
 
     if compilation_listener:
@@ -334,16 +349,16 @@ def compile(src, target=None, options=None, _env_vars=None):
             next_module = parse(full_name, ext, context)
         # If TRITON_STORE_BINARY_ONLY is 1, only store cubin/hsaco/json
         if (not store_only_binary) or (ext in ("cubin", "hsaco", "json")):
-            metadata_group[ir_filename] = fn_cache_manager.put(next_module, ir_filename)
+            metadata_group[ir_filename] = fn_cache_manager.put(_serialize(next_module), ir_filename)
         if fn_dump_manager is not None:
-            fn_dump_manager.put(next_module, ir_filename)
+            fn_dump_manager.put(_serialize(next_module), ir_filename)
             if ext == "cubin":
                 sass = get_sass(next_module)
                 fn_dump_manager.put(sass, file_name + ".sass")
         # use an env variable to parse ir from file
         if use_ir_loc == ext:
             ir_full_name = fn_cache_manager.get_file(ir_filename)
-            next_module.create_location_snapshot(ir_full_name)
+            ir.create_location_snapshot(next_module, ir_full_name)
             print(f"Creating new locations for {ir_full_name}")
         module = next_module
         if compilation_listener:

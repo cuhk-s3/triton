@@ -462,13 +462,54 @@ if(TRITON_BUILD_PYTHON_MODULE)
       MLIR_BINDINGS_PYTHON_DOMAIN=triton_mlir)
   endforeach()
 
-  get_target_property(mlir_python_root MLIRPythonSources.Core.Python INTERFACE_INCLUDE_DIRECTORIES)
-  get_target_property(mlir_python_sources MLIRPythonSources.Core.Python INTERFACE_SOURCES)
   set(mlir_package "${TRITON_WHEEL_DIR}/_C/mlir")
-  foreach(source IN LISTS mlir_python_sources)
-    file(RELATIVE_PATH relative_source "${mlir_python_root}" "${source}")
-    configure_file("${source}" "${mlir_package}/${relative_source}" COPYONLY)
+  function(copy_mlir_python_sources target)
+    get_target_property(root ${target} INTERFACE_INCLUDE_DIRECTORIES)
+    get_target_property(sources ${target} INTERFACE_SOURCES)
+    foreach(source IN LISTS sources)
+      file(RELATIVE_PATH relative_source "${root}" "${source}")
+      configure_file("${source}" "${mlir_package}/${relative_source}" COPYONLY)
+    endforeach()
+  endfunction()
+  copy_mlir_python_sources(MLIRPythonSources.Core.Python)
+  foreach(dialect arith cf scf math ub)
+    copy_mlir_python_sources(MLIRPythonSources.Dialects.${dialect})
+    copy_mlir_python_sources(MLIRPythonSources.Dialects.${dialect}.ops_gen)
   endforeach()
+
+  # Generate OpViews and the enums used by the frontend from the same
+  # TableGen definitions as the native dialects.
+  function(triton_python_bindings name kind td)
+    get_filename_component(td_dir "${PROJECT_SOURCE_DIR}/${td}" DIRECTORY)
+    set(output "${mlir_package}/dialects/${name}_${kind}s.py")
+    set(depfile "${CMAKE_CURRENT_BINARY_DIR}/${name}_${kind}s.d")
+    set(flags -gen-python-${kind}-bindings)
+    if(kind STREQUAL "op")
+      list(APPEND flags -bind-dialect=${name})
+    endif()
+    add_custom_command(OUTPUT "${output}"
+      COMMAND mlir-tblgen ${flags} -I "${PROJECT_SOURCE_DIR}/include"
+        -I "${td_dir}" -I "${PROJECT_SOURCE_DIR}/third_party"
+        -I "${PROJECT_SOURCE_DIR}/third_party/amd/include"
+        -I "${PROJECT_SOURCE_DIR}/third_party/proton/Dialect/include"
+        -I "${LLVM_INCLUDE_DIRS}" "${PROJECT_SOURCE_DIR}/${td}"
+        -o "${output}" -d "${depfile}"
+      DEPENDS "${PROJECT_SOURCE_DIR}/${td}" mlir-tblgen
+      DEPFILE "${depfile}" VERBATIM)
+    target_sources(triton PRIVATE "${output}")
+  endfunction()
+  triton_python_bindings(tt op include/triton/Dialect/Triton/IR/TritonOps.td)
+  triton_python_bindings(ttg op include/triton/Dialect/TritonGPU/IR/TritonGPUOps.td)
+  triton_python_bindings(ttng op include/triton/Dialect/TritonNvidiaGPU/IR/TritonNvidiaGPUOps.td)
+  triton_python_bindings(tt enum include/triton/Dialect/Triton/IR/TritonOps.td)
+  triton_python_bindings(ttg enum include/triton/Dialect/TritonGPU/IR/TritonGPUEnums.td)
+  triton_python_bindings(ttng enum include/triton/Dialect/TritonNvidiaGPU/IR/TritonNvidiaGPUEnums.td)
+  triton_python_bindings(tti op include/triton/Dialect/TritonInstrument/IR/TritonInstrumentOps.td)
+  triton_python_bindings(gluon op include/triton/Dialect/Gluon/IR/GluonOps.td)
+  triton_python_bindings(amdg op third_party/amd/include/Dialect/TritonAMDGPU/IR/TritonAMDGPUOps.td)
+  triton_python_bindings(proton op third_party/proton/Dialect/include/Dialect/Proton/IR/ProtonOps.td)
+  triton_python_bindings(proton_gpu op third_party/proton/Dialect/include/Dialect/ProtonGPU/IR/ProtonGPUOps.td)
+
   foreach(source _mlir.py _site_initialize_0.py)
     configure_file("${PYTHON_SRC_PATH}/mlir/${source}" "${mlir_package}/_mlir_libs/${source}" COPYONLY)
   endforeach()

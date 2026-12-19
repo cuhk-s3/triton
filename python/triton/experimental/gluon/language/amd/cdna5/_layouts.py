@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+from triton.experimental.gluon.language import _ir as ir
+from triton.experimental.gluon.language._layouts import PaddedSharedLayout, SharedLayout
 from triton.language.core import _unwrap_if_constexpr
 from triton.runtime.jit import constexpr_function
-
-from triton.experimental.gluon.language._layouts import PaddedSharedLayout, SharedLayout
 
 __all__ = [
     "PartitionedSharedLayout",
@@ -49,14 +50,10 @@ class PartitionedSharedLayout(SharedLayout):
         assert isinstance(self.partition_layout, SharedLayout), \
             f"PartitionedSharedLayout partition_layout must be a SharedLayout, got {type(self.partition_layout)}"
 
-    def _to_ir(self, builder):
-        partition_layout_ir = self.partition_layout._to_ir(builder)
-        return builder.get_partitioned_shared_layout(
-            self.num_partitions,
-            self.num_groups,
-            self.partition_dim,
-            partition_layout_ir,
-        )
+    def _to_ir(self):
+        partition_layout_ir = self.partition_layout._to_ir()
+        return ir.encoding("partitioned_shared", numPartitions=self.num_partitions, numGroups=self.num_groups,
+                           partitionDim=self.partition_dim, partitionLayout=partition_layout_ir)
 
     def mangle(self) -> str:
         partition_mangle = self.partition_layout.mangle()

@@ -24,11 +24,7 @@ mlir::MLIRContext *getLinearLayoutContext() {
   // We also deliberately avoid running its destructor during interpreter
   // shutdown (to avoid segfaults).
   //
-  // Do not create this via triton._C.libtriton.ir.context and release the
-  // Python object. That still intentionally keeps the context alive, but it
-  // also leaves a nanobind-owned instance registered at interpreter shutdown,
-  // which reports leaked ir.context/types/functions. Keeping only the raw C++
-  // context avoids leaking a Python/nanobind object.
+  // Keep the context in C++ to avoid retaining a Python object at shutdown.
   static auto *ctx =
       new mlir::MLIRContext(mlir::MLIRContext::Threading::DISABLED);
   return ctx;

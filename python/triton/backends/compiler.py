@@ -37,7 +37,7 @@ def enable_debug(pm: PassManager, context: Context) -> bool:
 
 
 @contextmanager
-def source_diagnostics(context: Context):
+def source_diagnostics(context: Context, failure_message="PassManager::run failed"):
     """Forward MLIR errors to Triton's source handler for the duration of the scope."""
     previous = context.emit_error_diagnostics
     handler = ir._SourceDiagnostics(context)
@@ -45,7 +45,7 @@ def source_diagnostics(context: Context):
         context.emit_error_diagnostics = True
         yield
     except MLIRError as error:
-        raise RuntimeError("PassManager::run failed") from error
+        raise RuntimeError(failure_message) from error
     finally:
         context.emit_error_diagnostics = previous
         del handler
@@ -137,3 +137,8 @@ class BaseBackend(metaclass=ABCMeta):
         if arg.data_ptr() % 16 == 0 and kwargs.get("align", False):
             return "D"
         return ""
+
+
+def module_int(module, name):
+    attrs = module.operation.attributes
+    return attrs[name].value if name in attrs else None

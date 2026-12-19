@@ -1,13 +1,18 @@
 from __future__ import annotations  # remove after python 3.11
+
 import builtins
-import warnings
-
-from typing import List, Optional, Sequence, Tuple, TypeVar, Generic, Type
 import numbers
+import warnings
+from typing import Generic, List, Optional, Sequence, Tuple, Type, TypeVar
 
+from triton._C.mlir.dialects import arith, math, tt_enums, ttg_enums
+from triton._C.mlir.dialects import tt_ops as tt
+from triton._C.mlir.dialects import ttg_ops as ttg
+from triton._C.mlir.dialects.arith import CmpFPredicate, CmpIPredicate
 from triton.runtime import driver
 
-from .._C.libtriton import ir
+from .._C.libtriton.ir import deduce_scale_factor
+from . import _ir
 from . import core as tl
 
 T = TypeVar('T')
@@ -27,10 +32,17 @@ class TritonSemantic(Generic[TensorTy]):
     tensor: Type[TensorTy] = tl.tensor
     lang = tl
 
-    builder: ir.builder
+    # The interpreter supplies NumPy implementations with the same signatures.
+    arith = arith
+    math = math
+    tt = tt
+    ttg = ttg
+    ops = _ir
 
-    def __init__(self, builder):
-        self.builder = builder
+    def __init__(self, *, options, codegen_fns, module):
+        self.options = options
+        self.codegen_fns = codegen_fns
+        self.module = module
 
     def make_tensor(self, handle, type) -> TensorTy:
         return self.tensor(handle, type)
@@ -45,12 +57,12 @@ class TritonSemantic(Generic[TensorTy]):
     def program_id(self, axis: int) -> TensorTy:
         if axis not in (0, 1, 2):
             raise ValueError(f"program_id axis must be 0, 1, or 2 but got {axis}")
-        return self.make_tensor(self.builder.create_get_program_id(axis), tl.int32)
+        return self.make_tensor(self.tt.get_program_id(axis), tl.int32)
 
     def num_programs(self, axis: int) -> TensorTy:
         if axis not in (0, 1, 2):
             raise ValueError(f"num_programs axis must be 0, 1, or 2 but got {axis}")
-        return self.make_tensor(self.builder.create_get_num_programs(axis), tl.int32)
+        return self.make_tensor(self.tt.get_num_programs(axis), tl.int32)
 
 # ===----------------------------------------------------------------------===//
 #                               Implicit Casting Utilities
@@ -233,7 +245,7 @@ class TritonSemantic(Generic[TensorTy]):
         return a, b, c
 
     def binary_op_sanitize_overflow_impl(self, lhs: TensorTy, rhs: TensorTy, binary_op: callable):
-        if lhs.type.scalar.int_bitwidth >= 64 or not self.builder.options.sanitize_overflow:
+        if lhs.type.scalar.int_bitwidth >= 64 or not self.options.sanitize_overflow:
             return
         lhs_sca_ty = lhs.type.scalar
         rhs_sca_ty = rhs.type.scalar
@@ -268,17 +280,18 @@ class TritonSemantic(Generic[TensorTy]):
             other_handle = other.handle
             if other.dtype.is_int_unsigned() and other.dtype.int_bitwidth < 64:
                 # addptr treats offset as signed. Zero-extend unsigned offsets to ensure they're positive
-                i64_ty = other.type.with_element_ty(tl.int64).to_ir(self.builder)
-                other_handle = self.builder.create_int_cast(other.handle, i64_ty, False)
-            return self.make_tensor(self.builder.create_addptr(input.handle, other_handle), input.type)
+                i64_ty = other.type.with_element_ty(tl.int64).to_ir(self.options)
+                other_handle = self.ops.int_cast(other.handle, i64_ty, False)
+            return self.make_tensor(self.tt.addptr(input.type.to_ir(self.options), input.handle, other_handle),
+                                    input.type)
         # float + float
         elif input_scalar_ty.is_floating():
-            return self.make_tensor(self.builder.create_fadd(input.handle, other.handle), input.type)
+            return self.make_tensor(self.arith.addf(input.handle, other.handle), input.type)
         # int + int
         elif input_scalar_ty.is_int():
             if sanitize_overflow:
                 self.binary_op_sanitize_overflow_impl(input, other, self.add)
-            return self.make_tensor(self.builder.create_add(input.handle, other.handle), input.type)
+            return self.make_tensor(self.arith.addi(input.handle, other.handle), input.type)
         raise TypeError(f"unexpected type {input_scalar_ty}")
 
     def sub(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number,
@@ -290,12 +303,12 @@ class TritonSemantic(Generic[TensorTy]):
             return self.add(input, self.minus(other), sanitize_overflow=False)
         # float - float
         if scalar_ty.is_floating():
-            return self.make_tensor(self.builder.create_fsub(input.handle, other.handle), input.type)
+            return self.make_tensor(self.arith.subf(input.handle, other.handle), input.type)
         # int - int
         elif scalar_ty.is_int():
             if sanitize_overflow:
                 self.binary_op_sanitize_overflow_impl(input, other, self.sub)
-            return self.make_tensor(self.builder.create_sub(input.handle, other.handle), input.type)
+            return self.make_tensor(self.arith.subi(input.handle, other.handle), input.type)
         raise TypeError(f"unexpected type {scalar_ty}")
 
     def mul(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number,
@@ -304,12 +317,12 @@ class TritonSemantic(Generic[TensorTy]):
         scalar_ty = input.type.scalar
         # float * float
         if scalar_ty.is_floating():
-            return self.make_tensor(self.builder.create_fmul(input.handle, other.handle), input.type)
+            return self.make_tensor(self.arith.mulf(input.handle, other.handle), input.type)
         # int * int
         elif scalar_ty.is_int():
             if sanitize_overflow:
                 self.binary_op_sanitize_overflow_impl(input, other, self.mul)
-            return self.make_tensor(self.builder.create_mul(input.handle, other.handle), input.type)
+            return self.make_tensor(self.arith.muli(input.handle, other.handle), input.type)
         raise TypeError(f"unexpected type {scalar_ty}")
 
     def truediv(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
@@ -335,7 +348,7 @@ class TritonSemantic(Generic[TensorTy]):
         # unreachable
         else:
             raise TypeError(f"unexpected type {input_scalar_ty}")
-        return self.make_tensor(self.builder.create_fdiv(input.handle, other.handle), input.type)
+        return self.make_tensor(self.arith.divf(input.handle, other.handle), input.type)
 
     def floordiv(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
         input, other = self.binary_op_type_checking_impl(input, other, False, False, True, True)
@@ -346,9 +359,9 @@ class TritonSemantic(Generic[TensorTy]):
             input = self.cast(input, ret_ty)
             other = self.cast(other, ret_ty)
             if ret_ty.is_int_signed():
-                return self.make_tensor(self.builder.create_sdiv(input.handle, other.handle), input.type)
+                return self.make_tensor(self.arith.divsi(input.handle, other.handle), input.type)
             else:
-                return self.make_tensor(self.builder.create_udiv(input.handle, other.handle), input.type)
+                return self.make_tensor(self.arith.divui(input.handle, other.handle), input.type)
         raise TypeError(f"unexpected type {input_scalar_ty}")
 
     def fdiv(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number, ieee_rounding: bool,
@@ -361,11 +374,11 @@ class TritonSemantic(Generic[TensorTy]):
         if approx:
             if not input.type.scalar.is_fp32():
                 raise ValueError("approx division requires float32 operands")
-            ret = self.builder.create_approx_divf(input.handle, other.handle)
+            ret = self.tt.approx_divf(input.handle, other.handle)
         elif ieee_rounding:
-            ret = self.builder.create_precise_divf(input.handle, other.handle)
+            ret = self.tt.precise_divf(input.handle, other.handle)
         else:
-            ret = self.builder.create_fdiv(input.handle, other.handle)
+            ret = self.arith.divf(input.handle, other.handle)
         return self.make_tensor(ret, input.type)
 
     def mod(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
@@ -374,7 +387,7 @@ class TritonSemantic(Generic[TensorTy]):
         other_scalar_ty = other.type.scalar
         # float % float
         if scalar_ty.is_floating():
-            return self.make_tensor(self.builder.create_frem(input.handle, other.handle), input.type)
+            return self.make_tensor(self.arith.remf(input.handle, other.handle), input.type)
         # % int
         elif scalar_ty.is_int():
             if scalar_ty.int_signedness != other_scalar_ty.int_signedness:
@@ -382,9 +395,9 @@ class TritonSemantic(Generic[TensorTy]):
                                 "because they have different signedness;"
                                 "this is unlikely to result in a useful answer. Cast them to the same signedness.")
             if scalar_ty.is_int_signed():
-                return self.make_tensor(self.builder.create_srem(input.handle, other.handle), input.type)
+                return self.make_tensor(self.arith.remsi(input.handle, other.handle), input.type)
             else:
-                return self.make_tensor(self.builder.create_urem(input.handle, other.handle), input.type)
+                return self.make_tensor(self.arith.remui(input.handle, other.handle), input.type)
         raise TypeError(f"unexpected type {scalar_ty}")
 
 ##############
@@ -396,15 +409,15 @@ class TritonSemantic(Generic[TensorTy]):
         dtype = x.dtype
         if dtype.is_floating():
             if propagate_nan == tl.PropagateNan.ALL:
-                return self.make_tensor(self.builder.create_minimumf(x.handle, y.handle), x.type)
+                return self.make_tensor(self.arith.minimumf(x.handle, y.handle), x.type)
             elif propagate_nan == tl.PropagateNan.NONE:
-                return self.make_tensor(self.builder.create_minnumf(x.handle, y.handle), x.type)
+                return self.make_tensor(self.arith.minnumf(x.handle, y.handle), x.type)
             else:
                 raise ValueError(f"Unexpected propagate_nan {propagate_nan}")
         elif dtype.is_int_signed():
-            return self.make_tensor(self.builder.create_minsi(x.handle, y.handle), x.type)
+            return self.make_tensor(self.arith.minsi(x.handle, y.handle), x.type)
         elif dtype.is_int_unsigned():
-            return self.make_tensor(self.builder.create_minui(x.handle, y.handle), x.type)
+            return self.make_tensor(self.arith.minui(x.handle, y.handle), x.type)
         else:
             raise TypeError(f"Unexpected dtype {dtype}")
 
@@ -413,15 +426,15 @@ class TritonSemantic(Generic[TensorTy]):
         dtype = x.dtype
         if dtype.is_floating():
             if propagate_nan == tl.PropagateNan.ALL:
-                return self.make_tensor(self.builder.create_maximumf(x.handle, y.handle), x.type)
+                return self.make_tensor(self.arith.maximumf(x.handle, y.handle), x.type)
             elif propagate_nan == tl.PropagateNan.NONE:
-                return self.make_tensor(self.builder.create_maxnumf(x.handle, y.handle), x.type)
+                return self.make_tensor(self.arith.maxnumf(x.handle, y.handle), x.type)
             else:
                 raise ValueError(f"Unexpected propagate_nan {propagate_nan}")
         elif dtype.is_int_signed():
-            return self.make_tensor(self.builder.create_maxsi(x.handle, y.handle), x.type)
+            return self.make_tensor(self.arith.maxsi(x.handle, y.handle), x.type)
         elif dtype.is_int_unsigned():
-            return self.make_tensor(self.builder.create_maxui(x.handle, y.handle), x.type)
+            return self.make_tensor(self.arith.maxui(x.handle, y.handle), x.type)
         else:
             raise TypeError(f"Unexpected dtype {dtype}")
 
@@ -431,7 +444,7 @@ class TritonSemantic(Generic[TensorTy]):
 
         dtype = x.dtype
         if dtype.is_floating():
-            return self.make_tensor(self.builder.create_clampf(x.handle, min.handle, max.handle, propagate_nan), x.type)
+            return self.make_tensor(self.tt.clampf(x.handle, min.handle, max.handle, propagate_nan), x.type)
         elif dtype.is_int():
             return self.minimum(self.maximum(x, min, propagate_nan), max, propagate_nan)
         else:
@@ -456,15 +469,15 @@ class TritonSemantic(Generic[TensorTy]):
 
     def and_(self, input: TensorTy, other: TensorTy) -> TensorTy:
         input, other = self.bitwise_op_type_checking_impl(input, other)
-        return self.make_tensor(self.builder.create_and(input.handle, other.handle), input.type)
+        return self.make_tensor(self.arith.andi(input.handle, other.handle), input.type)
 
     def or_(self, input: TensorTy, other: TensorTy) -> TensorTy:
         input, other = self.bitwise_op_type_checking_impl(input, other)
-        return self.make_tensor(self.builder.create_or(input.handle, other.handle), input.type)
+        return self.make_tensor(self.arith.ori(input.handle, other.handle), input.type)
 
     def xor_(self, input: TensorTy, other: TensorTy) -> TensorTy:
         input, other = self.bitwise_op_type_checking_impl(input, other)
-        return self.make_tensor(self.builder.create_xor(input.handle, other.handle), input.type)
+        return self.make_tensor(self.arith.xori(input.handle, other.handle), input.type)
 
     def logical_and(self, input: TensorTy, other: TensorTy) -> TensorTy:
         if not input.type.is_int1():
@@ -487,15 +500,15 @@ class TritonSemantic(Generic[TensorTy]):
 
     def lshr(self, input: TensorTy, other: TensorTy) -> TensorTy:
         input, other = self.bitwise_op_type_checking_impl(input, other)
-        return self.make_tensor(self.builder.create_lshr(input.handle, other.handle), input.type)
+        return self.make_tensor(self.arith.shrui(input.handle, other.handle), input.type)
 
     def ashr(self, input: TensorTy, other: TensorTy) -> TensorTy:
         input, other = self.bitwise_op_type_checking_impl(input, other)
-        return self.make_tensor(self.builder.create_ashr(input.handle, other.handle), input.type)
+        return self.make_tensor(self.arith.shrsi(input.handle, other.handle), input.type)
 
     def shl(self, input: TensorTy, other: TensorTy) -> TensorTy:
         input, other = self.bitwise_op_type_checking_impl(input, other)
-        return self.make_tensor(self.builder.create_shl(input.handle, other.handle), input.type)
+        return self.make_tensor(self.arith.shli(input.handle, other.handle), input.type)
 
 # ===----------------------------------------------------------------------===//
 #                               Unary Operators
@@ -509,101 +522,50 @@ class TritonSemantic(Generic[TensorTy]):
         if input_sca_ty.is_ptr():
             raise ValueError("wrong type argument to unary minus (" + input_sca_ty.__repr__() + ")")
         if input_sca_ty.is_floating():
-            return self.make_tensor(self.builder.create_fneg(input.handle), input.type)
-        _0 = self.make_tensor(self.builder.get_null_value(input_sca_ty.to_ir(self.builder)), input_sca_ty)
+            return self.make_tensor(self.arith.negf(input.handle), input.type)
+        _0 = self.make_tensor(self.ops.constant(input_sca_ty.to_ir(self.options), 0), input_sca_ty)
         return self.sub(_0, input, True)
 
     def invert(self, input: TensorTy) -> TensorTy:
         input_sca_ty = input.type.scalar
         if input_sca_ty.is_ptr() or input_sca_ty.is_floating():
             raise ValueError("wrong type argument to unary invert (" + input_sca_ty.__repr__() + ")")
-        _1 = self.make_tensor(self.builder.get_all_ones_value(input_sca_ty.to_ir(self.builder)), input_sca_ty)
+        _1 = self.make_tensor(self.ops.constant(input_sca_ty.to_ir(self.options), -1), input_sca_ty)
         return self.xor_(input, _1)
 
 # ===----------------------------------------------------------------------===//
 #                               Comparison Operators
 # ===----------------------------------------------------------------------===//
 
-    def _bool_like(self, v: TensorTy) -> tl.block_type:
-        return v.type.with_element_ty(tl.int1)
+    def _compare(self, input, other, fp, signed, unsigned):
+        input, other = self.binary_op_type_checking_impl(input, other)
+        scalar_ty = input.type.scalar
+        if scalar_ty.is_floating():
+            handle = self.arith.cmpf(fp, input.handle, other.handle)
+        elif scalar_ty.is_int():
+            predicate = signed if scalar_ty.is_int_signed() else unsigned
+            handle = self.arith.cmpi(predicate, input.handle, other.handle)
+        else:
+            raise TypeError(f"unexpected type {scalar_ty}")
+        return self.make_tensor(handle, input.type.with_element_ty(tl.int1))
 
     def greater_than(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
-        input, other = self.binary_op_type_checking_impl(input, other)
-        scalar_ty = input.type.scalar
-        # float > float
-        if scalar_ty.is_floating():
-            return self.make_tensor(self.builder.create_fcmpOGT(input.handle, other.handle), self._bool_like(input))
-        # > int
-        elif scalar_ty.is_int():
-            if scalar_ty.is_int_signed():
-                return self.make_tensor(self.builder.create_icmpSGT(input.handle, other.handle), self._bool_like(input))
-            else:
-                return self.make_tensor(self.builder.create_icmpUGT(input.handle, other.handle), self._bool_like(input))
-        raise TypeError(f"unexpected type {scalar_ty}")
+        return self._compare(input, other, CmpFPredicate.OGT, CmpIPredicate.sgt, CmpIPredicate.ugt)
 
     def greater_equal(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
-        input, other = self.binary_op_type_checking_impl(input, other)
-        scalar_ty = input.type.scalar
-        # float >= float
-        if scalar_ty.is_floating():
-            return self.make_tensor(self.builder.create_fcmpOGE(input.handle, other.handle), self._bool_like(input))
-        # >= int
-        elif scalar_ty.is_int():
-            if scalar_ty.is_int_signed():
-                return self.make_tensor(self.builder.create_icmpSGE(input.handle, other.handle), self._bool_like(input))
-            else:
-                return self.make_tensor(self.builder.create_icmpUGE(input.handle, other.handle), self._bool_like(input))
-        raise TypeError(f"unexpected type {scalar_ty}")
+        return self._compare(input, other, CmpFPredicate.OGE, CmpIPredicate.sge, CmpIPredicate.uge)
 
     def less_than(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
-        input, other = self.binary_op_type_checking_impl(input, other)
-        scalar_ty = input.type.scalar
-        # float < float
-        if scalar_ty.is_floating():
-            return self.make_tensor(self.builder.create_fcmpOLT(input.handle, other.handle), self._bool_like(input))
-        # < int
-        elif scalar_ty.is_int():
-            if scalar_ty.is_int_signed():
-                return self.make_tensor(self.builder.create_icmpSLT(input.handle, other.handle), self._bool_like(input))
-            else:
-                return self.make_tensor(self.builder.create_icmpULT(input.handle, other.handle), self._bool_like(input))
-        raise TypeError(f"unexpected type {scalar_ty}")
+        return self._compare(input, other, CmpFPredicate.OLT, CmpIPredicate.slt, CmpIPredicate.ult)
 
     def less_equal(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
-        input, other = self.binary_op_type_checking_impl(input, other)
-        scalar_ty = input.type.scalar
-        # float < float
-        if scalar_ty.is_floating():
-            return self.make_tensor(self.builder.create_fcmpOLE(input.handle, other.handle), self._bool_like(input))
-        # < int
-        elif scalar_ty.is_int():
-            if scalar_ty.is_int_signed():
-                return self.make_tensor(self.builder.create_icmpSLE(input.handle, other.handle), self._bool_like(input))
-            else:
-                return self.make_tensor(self.builder.create_icmpULE(input.handle, other.handle), self._bool_like(input))
-        raise TypeError(f"unexpected type {scalar_ty}")
+        return self._compare(input, other, CmpFPredicate.OLE, CmpIPredicate.sle, CmpIPredicate.ule)
 
     def equal(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
-        input, other = self.binary_op_type_checking_impl(input, other)
-        scalar_ty = input.type.scalar
-        # float == float
-        if scalar_ty.is_floating():
-            return self.make_tensor(self.builder.create_fcmpOEQ(input.handle, other.handle), self._bool_like(input))
-        # == int
-        elif scalar_ty.is_int():
-            return self.make_tensor(self.builder.create_icmpEQ(input.handle, other.handle), self._bool_like(input))
-        raise TypeError(f"unexpected type {scalar_ty}")
+        return self._compare(input, other, CmpFPredicate.OEQ, CmpIPredicate.eq, CmpIPredicate.eq)
 
     def not_equal(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
-        input, other = self.binary_op_type_checking_impl(input, other)
-        scalar_ty = input.type.scalar
-        # float == float
-        if scalar_ty.is_floating():
-            return self.make_tensor(self.builder.create_fcmpUNE(input.handle, other.handle), self._bool_like(input))
-        # == int
-        elif scalar_ty.is_int():
-            return self.make_tensor(self.builder.create_icmpNE(input.handle, other.handle), self._bool_like(input))
-        raise TypeError(f"unexpected type {scalar_ty}")
+        return self._compare(input, other, CmpFPredicate.UNE, CmpIPredicate.ne, CmpIPredicate.ne)
 
 # ===----------------------------------------------------------------------===//
 #                               Block Creation
@@ -624,8 +586,8 @@ class TritonSemantic(Generic[TensorTy]):
         shape = [range]
         if ret_ty is None:
             ret_ty = tl.block_type(tl.int32, shape)
-        ret_ty_ir = ret_ty.to_ir(self.builder)
-        return self.make_tensor(self.builder.create_make_range(ret_ty_ir, start, end), ret_ty)
+        ret_ty_ir = ret_ty.to_ir(self.options)
+        return self.make_tensor(self.tt.make_range(ret_ty_ir, start, end), ret_ty)
 
     def scalar_constant(self, value, dtype: tl.dtype) -> TensorTy:
         # scalar
@@ -637,18 +599,18 @@ class TritonSemantic(Generic[TensorTy]):
             value = 0
         if dtype.name == "fp8e4b15":
             # Validate target support
-            dtype.to_ir(self.builder)
-            value = self.make_tensor(self.builder.get_fp32(value), tl.float32)
+            dtype.to_ir(self.options)
+            value = self.make_tensor(self.ops.constant(tl.float32.to_ir(self.options), value), tl.float32)
             return self.cast(value, dtype)
         elif dtype.is_fp8():
-            value = self.builder.get_fp32(value)
-            value = self.builder.create_fp_trunc(value, dtype.to_ir(self.builder))
+            value = self.ops.constant(tl.float32.to_ir(self.options), value)
+            value = self.arith.truncf(dtype.to_ir(self.options), value)
         else:
-            get_value_fn = getattr(self.builder, f"get_{dtype.name}")
-            value = get_value_fn(value)
+            value = self.ops.constant(dtype.to_ir(self.options), value)
         return self.make_tensor(value, dtype)
 
     def make_scalar(self, value, dtype: tl.dtype) -> TensorTy:
+        value = tl._unwrap_if_constexpr(value)
         if isinstance(value, tl.tensor):
             assert value.numel.value == 1, "only accepts size-1 tensor"
             return self.cast(value, dtype)
@@ -667,10 +629,13 @@ class TritonSemantic(Generic[TensorTy]):
         if len(shape) == 0:
             return value
         ret_ty = tl.block_type(value.dtype, shape)
-        return self.make_tensor(self.builder.create_splat(ret_ty.to_ir(self.builder), value.handle), ret_ty)
+        return self.make_tensor(self.ops.splat(ret_ty.to_ir(self.options), value.handle), ret_ty)
 
     def unsplat(self, value: TensorTy) -> TensorTy:
-        return self.make_tensor(self.builder.create_unsplat(value.handle), value.dtype)
+        return self.make_tensor(self.tt.unsplat(value.handle), value.dtype)
+
+    def _reshape_type(self, input, dst_shape, can_reorder):
+        return tl.block_type(input.type.scalar, dst_shape)
 
     def reshape(self, input: TensorTy, dst_shape: List[int], can_reorder: bool) -> TensorTy:
         numel = 1
@@ -678,8 +643,9 @@ class TritonSemantic(Generic[TensorTy]):
             numel *= s
         if input.type.numel != numel:
             raise ValueError("reshape() cannot change total number of elements in tensor")
-        ret_ty = tl.block_type(input.type.scalar, dst_shape)
-        return self.make_tensor(self.builder.create_reshape(input.handle, dst_shape, can_reorder), ret_ty)
+        ret_ty = self._reshape_type(input, dst_shape, can_reorder)
+        handle = self.tt.reshape(ret_ty.to_ir(self.options), input.handle, allow_reorder=can_reorder)
+        return self.make_tensor(handle, ret_ty)
 
     def expand_dims(self, input: TensorTy, axis: int) -> TensorTy:
         dst_shape = [tl._unwrap_if_constexpr(x) for x in input.shape]
@@ -691,13 +657,13 @@ class TritonSemantic(Generic[TensorTy]):
             return self.splat(input, shape=dst_shape)
 
         ret_ty = tl.block_type(input.type.scalar, dst_shape)
-        return self.make_tensor(self.builder.create_expand_dims(input.handle, axis), ret_ty)
+        return self.make_tensor(self.tt.expand_dims(input.handle, axis), ret_ty)
 
     def cat(self, lhs: TensorTy, rhs: TensorTy, can_reorder: bool) -> TensorTy:
         assert can_reorder, "current implementation of `cat` always may reorder elements"
         assert len(lhs.shape) == 1, f"expected 1D input for cat, got {len(lhs.shape)}D"
         ret_type = tl.block_type(lhs.type.scalar, [lhs.shape[0] + rhs.shape[0]])
-        return self.tensor(self.builder.create_cat(lhs.handle, rhs.handle), ret_type)
+        return self.tensor(self.tt.cat(ret_type.to_ir(self.options), lhs.handle, rhs.handle), ret_type)
 
     def join(self, a: TensorTy, b: TensorTy) -> TensorTy:
         a, b = self.broadcast_impl_value(a, b)
@@ -709,28 +675,25 @@ class TritonSemantic(Generic[TensorTy]):
             a = self.expand_dims(a, 0)
             b = self.expand_dims(b, 0)
 
-        if isinstance(a.shape[-1], tl.constexpr):
-            two = tl.constexpr(2)
-        else:
-            two = 2
-        new_shape = a.shape + [two]
-
-        ret_type = tl.block_type(a.type.scalar, new_shape)
-        ret = self.make_tensor(self.builder.create_join(a.handle, b.handle), ret_type)
+        ret_type = tl.block_type(a.type.scalar, [*a.shape, 2])
+        ret = self.make_tensor(self.tt.join(ret_type.to_ir(self.options), a.handle, b.handle), ret_type)
 
         if was_rank_1:
             ret = self.reshape(ret, [2], can_reorder=False)
 
         return ret
 
+    def _split_type(self, a):
+        return tl.block_type(a.type.scalar, a.shape[:-1])
+
     def split(self, a: TensorTy) -> Tuple[TensorTy, TensorTy]:
         assert (len(a.shape) > 0), "split requires a non-scalar tensor"
         assert (tl._unwrap_if_constexpr(a.shape[-1]) == 2), \
             f"expected last dimension to be 2 for split, got {tl._unwrap_if_constexpr(a.shape[-1])}"
 
-        new_shape = a.shape[:-1]
-        ret_type = tl.block_type(a.type.scalar, new_shape)
-        outLHS, outRHS = self.builder.create_split(a.handle)
+        ret_type = self._split_type(a)
+        result = ret_type.to_ir(self.options)
+        outLHS, outRHS = self.tt.split(a.handle, results=[result, result])
         return (
             self.make_tensor(outLHS, ret_type),
             self.make_tensor(outRHS, ret_type),
@@ -744,7 +707,7 @@ class TritonSemantic(Generic[TensorTy]):
             raise ValueError(f"permute dims must be a permutation of 0, 1, ..., n-1, but were {dims}")
 
         ret_type = tl.block_type(input.type.scalar, [input.shape[d] for d in dims])
-        return self.make_tensor(self.builder.create_trans(input.handle, dims), ret_type)
+        return self.make_tensor(self.tt.trans(input.handle, dims), ret_type)
 
     def broadcast_impl_shape(self, input: TensorTy, shape: Tuple[int]) -> TensorTy:
         if not input.type.is_block():
@@ -760,7 +723,7 @@ class TritonSemantic(Generic[TensorTy]):
                                  f" must match the existing size ({item}) at non-singleton dimension"
                                  f" {i}: {src_shape}, {shape}")
         ret_ty = tl.block_type(input.type.scalar, shape)
-        return self.make_tensor(self.builder.create_broadcast(input.handle, shape), ret_ty)
+        return self.make_tensor(self.ops.broadcast(ret_ty.to_ir(self.options), input.handle), ret_ty)
 
     def broadcast_impl_value(self, lhs: TensorTy, rhs: TensorTy) -> TensorTy:
         lhs_ty = lhs.type
@@ -769,11 +732,11 @@ class TritonSemantic(Generic[TensorTy]):
         # make_shape_compatible(block, scalar)
         if lhs_ty.is_block() and not rhs_ty.is_block():
             rhs_ty = lhs_ty.with_element_ty(rhs_ty.scalar)
-            rhs = self.make_tensor(self.builder.create_splat(rhs_ty.to_ir(self.builder), rhs.handle), rhs_ty)
+            rhs = self.make_tensor(self.ops.splat(rhs_ty.to_ir(self.options), rhs.handle), rhs_ty)
         # make_shape_compatible(scalar, block)
         elif not lhs_ty.is_block() and rhs_ty.is_block():
             lhs_ty = rhs_ty.with_element_ty(lhs_ty.scalar)
-            lhs = self.make_tensor(self.builder.create_splat(lhs_ty.to_ir(self.builder), lhs.handle), lhs_ty)
+            lhs = self.make_tensor(self.ops.splat(lhs_ty.to_ir(self.options), lhs.handle), lhs_ty)
         # make_shape_compatible(block, block)
         elif lhs_ty.is_block() and rhs_ty.is_block():
             lhs_shape = lhs_ty.get_block_shapes()
@@ -782,14 +745,14 @@ class TritonSemantic(Generic[TensorTy]):
             if len(lhs_shape) < len(rhs_shape):
                 # Add new axes to lhs
                 for _ in range(len(lhs_shape), len(rhs_shape)):
-                    lhs = self.make_tensor(self.builder.create_expand_dims(lhs.handle, 0),
+                    lhs = self.make_tensor(self.tt.expand_dims(lhs.handle, 0),
                                            tl.block_type(lhs_ty.scalar, [1] + lhs_shape.values))
                     lhs_ty = lhs.type
                     lhs_shape = lhs_ty.get_block_shapes()
             elif len(rhs_shape) < len(lhs_shape):
                 # Add new axes to rhs
                 for _ in range(len(rhs_shape), len(lhs_shape)):
-                    rhs = self.make_tensor(self.builder.create_expand_dims(rhs.handle, 0),
+                    rhs = self.make_tensor(self.tt.expand_dims(rhs.handle, 0),
                                            tl.block_type(rhs_ty.scalar, [1] + rhs_shape.values))
                     rhs_ty = rhs.type
                     rhs_shape = rhs_ty.get_block_shapes()
@@ -808,10 +771,10 @@ class TritonSemantic(Generic[TensorTy]):
                                      "at index " + str(i) + ": " + str(left) + " and " + str(right))
             if lhs_shape != ret_shape:
                 ret_ty = tl.block_type(lhs_ty.scalar, ret_shape)
-                lhs = self.make_tensor(self.builder.create_broadcast(lhs.handle, ret_shape), ret_ty)
+                lhs = self.make_tensor(self.ops.broadcast(ret_ty.to_ir(self.options), lhs.handle), ret_ty)
             if rhs_shape != ret_shape:
                 ret_ty = tl.block_type(rhs_ty.scalar, ret_shape)
-                rhs = self.make_tensor(self.builder.create_broadcast(rhs.handle, ret_shape), ret_ty)
+                rhs = self.make_tensor(self.ops.broadcast(ret_ty.to_ir(self.options), rhs.handle), ret_ty)
         # (scalar, scalar) => returns original blocks
         return lhs, rhs
 
@@ -823,9 +786,9 @@ class TritonSemantic(Generic[TensorTy]):
         if rounding_mode is None:
             return None
         if rounding_mode == 'rtne':
-            return ir.ROUNDING_MODE.RTNE
+            return tt_enums.RoundingMode.RTNE
         if rounding_mode == 'rtz':
-            return ir.ROUNDING_MODE.RTZ
+            return tt_enums.RoundingMode.RTZ
         raise ValueError(f"Invalid rounding mode: {rounding_mode}. Supported rounding modes are 'rtne' and 'rtz'.")
 
     def bitcast(self, input: TensorTy, dst_ty: tl.dtype) -> TensorTy:
@@ -844,7 +807,7 @@ class TritonSemantic(Generic[TensorTy]):
         if src_bits != dst_bits:
             raise ValueError("Cannot bitcast data-type of size " + str(src_bits) + " to "
                              "data-type of size " + str(dst_bits))
-        return self.make_tensor(self.builder.create_bitcast(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
+        return self.make_tensor(self.tt.bitcast(dst_ty.to_ir(self.options), input.handle), dst_ty)
 
     def cast(self, input: TensorTy, dst_ty: tl.dtype, fp_downcast_rounding: Optional[str] = None) -> TensorTy:
         src_ty = input.type
@@ -861,8 +824,8 @@ class TritonSemantic(Generic[TensorTy]):
         use_custom_rounding = False
         if dst_sca_ty.is_floating() and src_sca_ty.is_floating(
         ) and dst_sca_ty.primitive_bitwidth < src_sca_ty.primitive_bitwidth:
-            if fp_downcast_rounding is None: fp_downcast_rounding = ir.ROUNDING_MODE.RTNE
-            elif fp_downcast_rounding != ir.ROUNDING_MODE.RTNE: use_custom_rounding = True
+            if fp_downcast_rounding is None: fp_downcast_rounding = tt_enums.RoundingMode.RTNE
+            elif fp_downcast_rounding != tt_enums.RoundingMode.RTNE: use_custom_rounding = True
         else:
             if fp_downcast_rounding is not None:
                 raise ValueError("fp_downcast_rounding should be set only for truncating fp conversions. "
@@ -872,19 +835,19 @@ class TritonSemantic(Generic[TensorTy]):
         # Keep FP16 <-> BF16 intact so backends can select a native conversion.
         if (src_sca_ty.is_bf16() and dst_sca_ty.is_fp16()) or (src_sca_ty.is_fp16() and dst_sca_ty.is_bf16()):
             return self.make_tensor(
-                self.builder.create_fp_to_fp(input.handle, dst_ty.to_ir(self.builder), ir.ROUNDING_MODE.RTNE), dst_ty)
+                self.tt.fp_to_fp(dst_ty.to_ir(self.options), input.handle, rounding=tt_enums.RoundingMode.RTNE), dst_ty)
 
         if (src_sca_ty.is_fp8e4b15() or dst_sca_ty.is_fp8e4b15()):
-            assert self.builder.codegen_fns.get(
+            assert self.codegen_fns.get(
                 "convert_custom_types") is not None, "target doesn't provide conversion for this type."
-            return self.builder.codegen_fns["convert_custom_types"](input, dst_ty, fp_downcast_rounding, _semantic=self)
+            return self.codegen_fns["convert_custom_types"](input, dst_ty, fp_downcast_rounding, _semantic=self)
         # Casting with customized floating types involved: fp8 <=> bf16, fp16, fp32, fp64
         # and non-default rounding modes for downcasting
         if (src_sca_ty.is_fp8() and dst_sca_ty.is_floating()) or \
            (src_sca_ty.is_floating() and dst_sca_ty.is_fp8()) or \
            use_custom_rounding:
             return self.make_tensor(
-                self.builder.create_fp_to_fp(input.handle, dst_ty.to_ir(self.builder), fp_downcast_rounding), dst_ty)
+                self.tt.fp_to_fp(dst_ty.to_ir(self.options), input.handle, rounding=fp_downcast_rounding), dst_ty)
 
         # bf16 <=> (not fp32)
         if (src_sca_ty.is_fp16() and not dst_sca_ty.is_fp32()) or \
@@ -898,7 +861,7 @@ class TritonSemantic(Generic[TensorTy]):
             dst_sca_ty.is_floating() and \
             src_sca_ty.primitive_bitwidth > dst_sca_ty.primitive_bitwidth
         if truncate_fp:
-            return self.make_tensor(self.builder.create_fp_trunc(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
+            return self.make_tensor(self.arith.truncf(dst_ty.to_ir(self.options), input.handle), dst_ty)
 
         # Standard floating types' casting: extension
         #   fp32 => fp64
@@ -908,54 +871,54 @@ class TritonSemantic(Generic[TensorTy]):
             dst_sca_ty.is_floating() and \
             src_sca_ty.primitive_bitwidth < dst_sca_ty.primitive_bitwidth
         if ext_fp:
-            return self.make_tensor(self.builder.create_fp_ext(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
+            return self.make_tensor(self.arith.extf(dst_ty.to_ir(self.options), input.handle), dst_ty)
 
         # Casting between integer types
         if src_sca_ty.is_int() and dst_sca_ty.is_int() and \
            (src_sca_ty.int_bitwidth != dst_sca_ty.int_bitwidth or src_sca_ty.int_signedness != dst_sca_ty.int_signedness):
             sign_extend = src_sca_ty.is_int_signed() and not src_sca_ty.is_bool()
             if dst_sca_ty.is_bool():
-                ty = input.dtype.to_ir(self.builder)
-                _0 = self.make_tensor(self.builder.get_null_value(ty), input.dtype)
+                ty = input.dtype.to_ir(self.options)
+                _0 = self.make_tensor(self.ops.constant(ty, 0), input.dtype)
                 return self.not_equal(input, _0)
             else:
-                return self.make_tensor(
-                    self.builder.create_int_cast(input.handle, dst_ty.to_ir(self.builder), sign_extend), dst_ty)
+                return self.make_tensor(self.ops.int_cast(input.handle, dst_ty.to_ir(self.options), sign_extend),
+                                        dst_ty)
 
         # Casting standard floating types to integer types
         if src_sca_ty.is_standard_floating() and dst_sca_ty.is_int():
             if dst_sca_ty.is_bool():
-                ty = input.dtype.to_ir(self.builder)
-                _0 = self.make_tensor(self.builder.get_null_value(ty), input.dtype)
+                ty = input.dtype.to_ir(self.options)
+                _0 = self.make_tensor(self.ops.constant(ty, 0), input.dtype)
                 return self.not_equal(input, _0)
             elif dst_sca_ty.is_int_signed():
-                return self.make_tensor(self.builder.create_fp_to_si(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
+                return self.make_tensor(self.arith.fptosi(dst_ty.to_ir(self.options), input.handle), dst_ty)
             else:
-                return self.make_tensor(self.builder.create_fp_to_ui(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
+                return self.make_tensor(self.arith.fptoui(dst_ty.to_ir(self.options), input.handle), dst_ty)
 
         # Casting integer types to standard floating types
         if src_sca_ty.is_int() and dst_sca_ty.is_standard_floating():
             if src_sca_ty.is_bool() or not src_sca_ty.is_int_signed():
-                return self.make_tensor(self.builder.create_ui_to_fp(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
+                return self.make_tensor(self.arith.uitofp(dst_ty.to_ir(self.options), input.handle), dst_ty)
             else:
-                return self.make_tensor(self.builder.create_si_to_fp(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
+                return self.make_tensor(self.arith.sitofp(dst_ty.to_ir(self.options), input.handle), dst_ty)
 
         # Casting pointer types to integer types
         if src_sca_ty.is_ptr() and dst_sca_ty.is_int():
             bitwidth = dst_sca_ty.int_bitwidth
             if bitwidth == 64:
-                return self.make_tensor(self.builder.create_ptr_to_int(input.handle, dst_ty.to_ir(self.builder)),
-                                        dst_ty)
+                return self.make_tensor(self.tt.ptr_to_int(dst_ty.to_ir(self.options), input.handle), dst_ty)
             if bitwidth == 1:
-                return self.not_equal(self.cast(input, tl.int64), self.make_tensor(self.builder.get_int64(0), tl.int64))
+                return self.not_equal(self.cast(input, tl.int64),
+                                      self.make_tensor(self.ops.constant(tl.int64.to_ir(self.options), 0), tl.int64))
 
         # Casting integer types to pointer types
         if src_sca_ty.is_int() and dst_sca_ty.is_ptr():
-            return self.make_tensor(self.builder.create_int_to_ptr(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
+            return self.make_tensor(self.tt.int_to_ptr(dst_ty.to_ir(self.options), input.handle), dst_ty)
 
         # Casting pointer types to pointer types
         if src_sca_ty.is_ptr() and dst_sca_ty.is_ptr():
-            return self.make_tensor(self.builder.create_bitcast(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
+            return self.make_tensor(self.tt.bitcast(dst_ty.to_ir(self.options), input.handle), dst_ty)
 
         assert False, f'cannot cast {input} to {dst_ty}'
 
@@ -964,42 +927,42 @@ class TritonSemantic(Generic[TensorTy]):
 # ===----------------------------------------------------------------------===//
 
     def _str_to_load_cache_modifier(self, cache_modifier):
-        cache = ir.CACHE_MODIFIER.NONE  # default
+        cache = tt_enums.CacheModifier.NONE  # default
         if cache_modifier:
             if cache_modifier == ".ca":
-                cache = ir.CACHE_MODIFIER.CA
+                cache = tt_enums.CacheModifier.CA
             elif cache_modifier == ".cg":
-                cache = ir.CACHE_MODIFIER.CG
+                cache = tt_enums.CacheModifier.CG
             elif cache_modifier == ".cs":
-                cache = ir.CACHE_MODIFIER.CS
+                cache = tt_enums.CacheModifier.CS
             elif cache_modifier == ".cv":
-                cache = ir.CACHE_MODIFIER.CV
+                cache = tt_enums.CacheModifier.CV
             else:
                 raise ValueError(f"Cache modifier {cache_modifier} not supported")
         return cache
 
     def _str_to_store_cache_modifier(self, cache_modifier):
-        cache = ir.CACHE_MODIFIER.NONE  # default
+        cache = tt_enums.CacheModifier.NONE  # default
         if cache_modifier:
             if cache_modifier == ".wb":
-                cache = ir.CACHE_MODIFIER.WB
+                cache = tt_enums.CacheModifier.WB
             elif cache_modifier == ".cg":
-                cache = ir.CACHE_MODIFIER.CG
+                cache = tt_enums.CacheModifier.CG
             elif cache_modifier == ".cs":
-                cache = ir.CACHE_MODIFIER.CS
+                cache = tt_enums.CacheModifier.CS
             elif cache_modifier == ".wt":
-                cache = ir.CACHE_MODIFIER.WT
+                cache = tt_enums.CacheModifier.WT
             else:
                 raise ValueError(f"Cache modifier {cache_modifier} not supported")
         return cache
 
     def _str_to_eviction_policy(self, eviction_policy):
-        eviction = ir.EVICTION_POLICY.NORMAL  # default
+        eviction = tt_enums.EvictionPolicy.NORMAL  # default
         if eviction_policy:
             if eviction_policy == "evict_last":
-                eviction = ir.EVICTION_POLICY.EVICT_LAST
+                eviction = tt_enums.EvictionPolicy.EVICT_LAST
             elif eviction_policy == "evict_first":
-                eviction = ir.EVICTION_POLICY.EVICT_FIRST
+                eviction = tt_enums.EvictionPolicy.EVICT_FIRST
             else:
                 raise ValueError(f"Eviction policy {eviction_policy} not supported")
         return eviction
@@ -1008,44 +971,44 @@ class TritonSemantic(Generic[TensorTy]):
         padding = None  # default
         if padding_option:
             if padding_option == "zero":
-                padding = ir.PADDING_OPTION.PAD_ZERO
+                padding = tt_enums.PaddingOption.PAD_ZERO
             elif padding_option == "nan":
-                padding = ir.PADDING_OPTION.PAD_NAN
+                padding = tt_enums.PaddingOption.PAD_NAN
             else:
                 raise ValueError(f"Padding option {padding_option} not supported")
         return padding
 
-    def _str_to_sem(self, sem_option, default=ir.MEM_SEMANTIC.ACQUIRE_RELEASE):
+    def _str_to_sem(self, sem_option, default=tt_enums.MemSemantic.ACQUIRE_RELEASE):
         sem = default
         if sem_option:
             if sem_option == "acquire":
-                sem = ir.MEM_SEMANTIC.ACQUIRE
+                sem = tt_enums.MemSemantic.ACQUIRE
             elif sem_option == "release":
-                sem = ir.MEM_SEMANTIC.RELEASE
+                sem = tt_enums.MemSemantic.RELEASE
             elif sem_option == "acq_rel":
-                sem = ir.MEM_SEMANTIC.ACQUIRE_RELEASE
+                sem = tt_enums.MemSemantic.ACQUIRE_RELEASE
             elif sem_option == "relaxed":
-                sem = ir.MEM_SEMANTIC.RELAXED
+                sem = tt_enums.MemSemantic.RELAXED
             else:
                 raise ValueError(f"Memory semantic {sem_option} not supported")
         return sem
 
     def _str_to_scope(self, scope_option):
-        scope = ir.MEM_SYNC_SCOPE.GPU
+        scope = tt_enums.MemSyncScope.GPU
         if scope_option:
             if scope_option == "gpu":
-                scope = ir.MEM_SYNC_SCOPE.GPU
+                scope = tt_enums.MemSyncScope.GPU
             elif scope_option == "cta":
-                scope = ir.MEM_SYNC_SCOPE.CTA
+                scope = tt_enums.MemSyncScope.CTA
             elif scope_option == "sys":
-                scope = ir.MEM_SYNC_SCOPE.SYSTEM
+                scope = tt_enums.MemSyncScope.SYSTEM
             else:
                 raise ValueError(f"Memory semantic {scope_option} not supported")
         return scope
 
     def load(self, ptr: TensorTy, mask: Optional[TensorTy], other: Optional[TensorTy], cache_policy,
              is_volatile: bool) -> TensorTy:
-        cache_policy = cache_policy._to_ir(self.builder)
+        cache_policy = cache_policy._to_ir()
         if not ptr.type.scalar.is_ptr():
             raise ValueError(f"Unsupported ptr type {ptr.type.__repr__()} in `tl.load`")
 
@@ -1090,12 +1053,10 @@ class TritonSemantic(Generic[TensorTy]):
             dst_ty = elt_ty
 
         # Build IR
-        if mask is None:
-            ret = self.make_tensor(self.builder.create_load(ptr.handle, cache_policy, is_volatile), dst_ty)
-        else:
-            ret = self.make_tensor(
-                self.builder.create_masked_load(ptr.handle, mask.handle, other.handle if other else None, cache_policy,
-                                                is_volatile), dst_ty)
+        handle = self.tt.load(ptr.handle, mask=mask.handle if mask is not None else None,
+                              other=other.handle if other is not None else None, cache_policy=cache_policy,
+                              is_volatile=is_volatile)
+        ret = self.make_tensor(handle, dst_ty)
         if is_bool:
             ret = self.cast(ret, tl.int1)
         return ret
@@ -1107,7 +1068,8 @@ class TritonSemantic(Generic[TensorTy]):
         assert len(offsets) == ndim, f"expected {ndim} offsets, but got {len(offsets)}"
 
         offsets = self._convert_to_ir_values(offsets, require_i64=False)
-        x = self.builder.create_descriptor_load(desc.handle, offsets, cache_policy._to_ir(self.builder))
+        x = self.tt.descriptor_load(desc.block_type.to_ir(self.options), desc.handle, offsets,
+                                    cache_policy=cache_policy._to_ir())
         return self.make_tensor(x, desc.block_type)
 
     def validate_store_like(self, desc: tl.tensor_descriptor_base, value: TensorTy, offsets) -> None:
@@ -1123,15 +1085,14 @@ class TritonSemantic(Generic[TensorTy]):
         # implicitly cast to the descriptor's type
         value = self.cast(value, desc.dtype)
         offsets = self._convert_to_ir_values(offsets, require_i64=False)
-        return self.make_tensor(self.builder.create_descriptor_store(desc.handle, value.handle, offsets), tl.void)
+        return self.make_tensor(self.tt.descriptor_store(desc.handle, value.handle, offsets), tl.void)
 
     def descriptor_atomic_add(self, desc: tl.tensor_descriptor_base, value: TensorTy, offsets) -> TensorTy:
         self.validate_store_like(desc, value, offsets)
         assert desc.dtype in {tl.uint32, tl.int32, tl.uint64, tl.float32, tl.float16, tl.bfloat16}, "Unsupported dtype"
         offsets = self._convert_to_ir_values(offsets, require_i64=False)
-        kind = ir.DESCRIPTOR_REDUCE_KIND.ADD
-        return self.make_tensor(self.builder.create_descriptor_reduce(kind, desc.handle, value.handle, offsets),
-                                tl.void)
+        kind = tt_enums.DescriptorReduceKind.ADD
+        return self.make_tensor(self.tt.descriptor_reduce(kind, desc.handle, value.handle, offsets), tl.void)
 
     def _has_native_tma(self, ):
         target = driver.active.get_current_target()
@@ -1146,41 +1107,36 @@ class TritonSemantic(Generic[TensorTy]):
         self.validate_store_like(desc, value, offsets)
         self._descriptor_atomic_min_max_supported(desc.dtype)
         offsets = self._convert_to_ir_values(offsets, require_i64=False)
-        kind = ir.DESCRIPTOR_REDUCE_KIND.MIN
-        return self.make_tensor(self.builder.create_descriptor_reduce(kind, desc.handle, value.handle, offsets),
-                                tl.void)
+        kind = tt_enums.DescriptorReduceKind.MIN
+        return self.make_tensor(self.tt.descriptor_reduce(kind, desc.handle, value.handle, offsets), tl.void)
 
     def descriptor_atomic_max(self, desc: tl.tensor_descriptor_base, value: TensorTy, offsets) -> TensorTy:
         self.validate_store_like(desc, value, offsets)
         self._descriptor_atomic_min_max_supported(desc.dtype)
         offsets = self._convert_to_ir_values(offsets, require_i64=False)
-        kind = ir.DESCRIPTOR_REDUCE_KIND.MAX
-        return self.make_tensor(self.builder.create_descriptor_reduce(kind, desc.handle, value.handle, offsets),
-                                tl.void)
+        kind = tt_enums.DescriptorReduceKind.MAX
+        return self.make_tensor(self.tt.descriptor_reduce(kind, desc.handle, value.handle, offsets), tl.void)
 
     def descriptor_atomic_and(self, desc: tl.tensor_descriptor_base, value: TensorTy, offsets) -> TensorTy:
         self.validate_store_like(desc, value, offsets)
         assert desc.dtype in {tl.uint32, tl.int32, tl.uint64, tl.int64}, "Unsupported dtype"
         offsets = self._convert_to_ir_values(offsets, require_i64=False)
-        kind = ir.DESCRIPTOR_REDUCE_KIND.AND
-        return self.make_tensor(self.builder.create_descriptor_reduce(kind, desc.handle, value.handle, offsets),
-                                tl.void)
+        kind = tt_enums.DescriptorReduceKind.AND
+        return self.make_tensor(self.tt.descriptor_reduce(kind, desc.handle, value.handle, offsets), tl.void)
 
     def descriptor_atomic_or(self, desc: tl.tensor_descriptor_base, value: TensorTy, offsets) -> TensorTy:
         self.validate_store_like(desc, value, offsets)
         assert desc.dtype in {tl.uint32, tl.int32, tl.uint64, tl.int64}, "Unsupported dtype"
         offsets = self._convert_to_ir_values(offsets, require_i64=False)
-        kind = ir.DESCRIPTOR_REDUCE_KIND.OR
-        return self.make_tensor(self.builder.create_descriptor_reduce(kind, desc.handle, value.handle, offsets),
-                                tl.void)
+        kind = tt_enums.DescriptorReduceKind.OR
+        return self.make_tensor(self.tt.descriptor_reduce(kind, desc.handle, value.handle, offsets), tl.void)
 
     def descriptor_atomic_xor(self, desc: tl.tensor_descriptor_base, value: TensorTy, offsets) -> TensorTy:
         self.validate_store_like(desc, value, offsets)
         assert desc.dtype in {tl.uint32, tl.int32, tl.uint64, tl.int64}, "Unsupported dtype"
         offsets = self._convert_to_ir_values(offsets, require_i64=False)
-        kind = ir.DESCRIPTOR_REDUCE_KIND.XOR
-        return self.make_tensor(self.builder.create_descriptor_reduce(kind, desc.handle, value.handle, offsets),
-                                tl.void)
+        kind = tt_enums.DescriptorReduceKind.XOR
+        return self.make_tensor(self.tt.descriptor_reduce(kind, desc.handle, value.handle, offsets), tl.void)
 
     def descriptor_gather(self, desc, x_offsets, y_offset, cache_modifier: str, eviction_policy: str) -> TensorTy:
         assert isinstance(desc, tl.tensor_descriptor_base), \
@@ -1206,7 +1162,7 @@ class TritonSemantic(Generic[TensorTy]):
 
         type = tl.block_type(desc.dtype, [x_offsets.shape[0], desc.block_shape[1]])
         y_offset = self._convert_to_ir_values((y_offset, ), require_i64=False)[0]
-        x = self.builder.create_descriptor_gather(desc.handle, x_offsets.handle, y_offset, type.to_ir(self.builder))
+        x = self.tt.descriptor_gather(type.to_ir(self.options), desc.handle, x_offsets.handle, y_offset)
         return self.make_tensor(x, type)
 
     def descriptor_scatter(self, desc, value: TensorTy, x_offsets, y_offset) -> TensorTy:
@@ -1230,7 +1186,7 @@ class TritonSemantic(Generic[TensorTy]):
             1] >= min_cols, f"descriptor scatter of {dtype} must have at least {min_cols} columns, but got {desc.block_shape[1]}"
 
         y_offset = self._convert_to_ir_values((y_offset, ), require_i64=False)[0]
-        self.builder.create_descriptor_scatter(desc.handle, value.handle, x_offsets.handle, y_offset)
+        self.tt.descriptor_scatter(desc.handle, x_offsets.handle, y_offset, value.handle)
         return self.make_tensor(None, tl.void)
 
     def _broadcast_ptr_val_mask(self, ptr, val, mask):
@@ -1245,7 +1201,7 @@ class TritonSemantic(Generic[TensorTy]):
         return ptr, val, mask
 
     def store(self, ptr: TensorTy, val: TensorTy, mask: Optional[TensorTy], cache_policy) -> TensorTy:
-        cache_policy = cache_policy._to_ir(self.builder)
+        cache_policy = cache_policy._to_ir()
         if ptr.type.is_const() or ptr.type.scalar.is_const():
             raise ValueError("Cannot store to a constant pointer")
 
@@ -1278,12 +1234,11 @@ class TritonSemantic(Generic[TensorTy]):
             val = self.cast(val, elt_ty)
 
         # Build IR
-        if mask is None:
-            return self.make_tensor(self.builder.create_store(ptr.handle, val.handle, cache_policy), tl.void)
-        if not mask.type.scalar.is_bool():
+        if mask is not None and not mask.type.scalar.is_bool():
             raise ValueError("Mask must have boolean scalar type")
-        return self.make_tensor(self.builder.create_masked_store(ptr.handle, val.handle, mask.handle, cache_policy),
-                                tl.void)
+        handle = self.tt.store(ptr.handle, val.handle, mask=mask.handle if mask is not None else None,
+                               cache_policy=cache_policy)
+        return self.make_tensor(handle, tl.void)
 
 #########
 # atomic
@@ -1326,11 +1281,11 @@ class TritonSemantic(Generic[TensorTy]):
             val = self.cast(val, element_ty)
 
         if mask is None:
-            mask_ir = self.builder.get_int1(True)
+            mask_ir = self.ops.constant(tl.int1.to_ir(self.options), True)
             mask_ty = tl.int1
             if ptr.type.is_block():
                 mask_ty = ptr.type.with_element_ty(tl.int1)
-                mask_ir = self.builder.create_splat(mask_ty.to_ir(self.builder), mask_ir)
+                mask_ir = self.ops.splat(mask_ty.to_ir(self.options), mask_ir)
             mask = self.make_tensor(mask_ir, mask_ty)
         elif not mask.type.scalar.is_bool():
             raise ValueError("Mask must have boolean scalar type")
@@ -1340,12 +1295,12 @@ class TritonSemantic(Generic[TensorTy]):
         ptr_ty = ptr.type.scalar
         ptr, _, mask = self._atomic_typechecking_impl(ptr, None, mask, "load")
         self._validate_atomic_load_store_element_type(ptr.type.scalar.element_ty, "load")
-        sem = self._str_to_sem(sem, default=ir.MEM_SEMANTIC.ACQUIRE)
-        if sem not in [ir.MEM_SEMANTIC.ACQUIRE, ir.MEM_SEMANTIC.RELAXED]:
+        sem = self._str_to_sem(sem, default=tt_enums.MemSemantic.ACQUIRE)
+        if sem not in [tt_enums.MemSemantic.ACQUIRE, tt_enums.MemSemantic.RELAXED]:
             raise ValueError("atomic_load only supports acquire and relaxed semantics")
         scope = self._str_to_scope(scope)
         result_ty = ptr.type.with_element_ty(ptr.type.scalar.element_ty) if ptr.type.is_block() else ptr.type.element_ty
-        handle = self.builder.create_atomic_load(ptr.handle, mask.handle, sem, scope)
+        handle = self.tt.atomic_load(ptr.handle, sem, scope, mask=mask.handle)
         result = self.make_tensor(handle, result_ty)
         if ptr_ty.element_ty == tl.int1:
             result = self.cast(result, tl.int1)
@@ -1354,11 +1309,11 @@ class TritonSemantic(Generic[TensorTy]):
     def atomic_store(self, ptr: TensorTy, val: TensorTy, mask: Optional[TensorTy], sem: str, scope: str) -> TensorTy:
         ptr, val, mask = self._atomic_typechecking_impl(ptr, val, mask, "store")
         self._validate_atomic_load_store_element_type(ptr.type.scalar.element_ty, "store")
-        sem = self._str_to_sem(sem, default=ir.MEM_SEMANTIC.RELEASE)
-        if sem not in [ir.MEM_SEMANTIC.RELEASE, ir.MEM_SEMANTIC.RELAXED]:
+        sem = self._str_to_sem(sem, default=tt_enums.MemSemantic.RELEASE)
+        if sem not in [tt_enums.MemSemantic.RELEASE, tt_enums.MemSemantic.RELAXED]:
             raise ValueError("atomic_store only supports release and relaxed semantics")
         scope = self._str_to_scope(scope)
-        self.builder.create_atomic_store(ptr.handle, val.handle, mask.handle, sem, scope)
+        self.tt.atomic_store(ptr.handle, val.handle, sem, scope, mask=mask.handle)
         return self.make_tensor(None, tl.void)
 
     def atomic_poll(self, ptr: TensorTy, expected: TensorTy, sem: str, scope: str,
@@ -1376,21 +1331,16 @@ class TritonSemantic(Generic[TensorTy]):
         expected = self.cast(expected, element_ty)
         ptr, expected, _ = self._broadcast_ptr_val_mask(ptr, expected, None)
 
-        sem = self._str_to_sem(sem, default=ir.MEM_SEMANTIC.ACQUIRE)
-        if sem not in [ir.MEM_SEMANTIC.ACQUIRE, ir.MEM_SEMANTIC.RELAXED]:
+        sem = self._str_to_sem(sem, default=tt_enums.MemSemantic.ACQUIRE)
+        if sem not in [tt_enums.MemSemantic.ACQUIRE, tt_enums.MemSemantic.RELAXED]:
             raise ValueError("atomic_poll only supports acquire and relaxed semantics")
         scope = self._str_to_scope(scope)
         if timeout_ns is not None:
             if timeout_ns.type.is_block() or not timeout_ns.type.is_int():
                 raise ValueError("atomic_poll timeout_ns must be a scalar integer")
             timeout_ns = self.cast(timeout_ns, tl.uint64)
-        handle = self.builder.create_atomic_poll(
-            ptr.handle,
-            expected.handle,
-            ir.value() if timeout_ns is None else timeout_ns.handle,
-            sem,
-            scope,
-        )
+        handle = self.tt.atomic_poll(ptr.handle, expected.handle, sem, scope,
+                                     timeout=timeout_ns.handle if timeout_ns is not None else None)
         return self.make_tensor(handle, expected.type.with_element_ty(tl.int1))
 
     def atomic_cas(self, ptr: TensorTy, cmp: TensorTy, val: TensorTy, sem: str, scope: str) -> TensorTy:
@@ -1399,8 +1349,8 @@ class TritonSemantic(Generic[TensorTy]):
         element_ty = ptr.type.scalar.element_ty
         if element_ty.primitive_bitwidth not in [16, 32, 64]:
             raise ValueError("atomic_cas only supports elements with width {16, 32, 64}")
-        return self.make_tensor(self.builder.create_atomic_cas(ptr.handle, cmp.handle, val.handle, sem, scope),
-                                val.type)
+        return self.make_tensor(
+            self.tt.atomic_cas(val.type.to_ir(self.options), ptr.handle, cmp.handle, val.handle, sem, scope), val.type)
 
     def atom_red_typechecking_impl(self, ptr: TensorTy, val: TensorTy, mask: TensorTy,
                                    op: str) -> Tuple[TensorTy, TensorTy, TensorTy]:
@@ -1415,6 +1365,11 @@ class TritonSemantic(Generic[TensorTy]):
         signbit = self.lshr(ix, bitwidth - 1)
         return self.cast(signbit, tl.int1)
 
+    def _atomic_rmw(self, kind, ptr, val, mask, sem, scope):
+        handle = self.tt.atomic_rmw(val.type.to_ir(self.options), kind, ptr.handle, val.handle, sem, scope,
+                                    mask=mask.handle)
+        return self.make_tensor(handle, val.type)
+
     def atomic_max(self, ptr: TensorTy, val: TensorTy, mask: TensorTy, sem: str, scope: str) -> TensorTy:
         ptr, val, mask = self.atom_red_typechecking_impl(ptr, val, mask, 'max')
         sem = self._str_to_sem(sem)
@@ -1423,13 +1378,9 @@ class TritonSemantic(Generic[TensorTy]):
         # direct call to atomic_max for integers
         if sca_ty.is_int():
             if sca_ty.is_int_signed():
-                return self.make_tensor(
-                    self.builder.create_atomic_rmw(ir.ATOMIC_OP.MAX, ptr.handle, val.handle, mask.handle, sem, scope),
-                    val.type)
+                return self._atomic_rmw(tt_enums.RMWOp.MAX, ptr, val, mask, sem, scope)
             else:
-                return self.make_tensor(
-                    self.builder.create_atomic_rmw(ir.ATOMIC_OP.UMAX, ptr.handle, val.handle, mask.handle, sem, scope),
-                    val.type)
+                return self._atomic_rmw(tt_enums.RMWOp.UMAX, ptr, val, mask, sem, scope)
         # for float
         # return atomic_smax(i_ptr, i_val) if val >= 0
         # return atomic_umin(i_ptr, i_val) if val < 0
@@ -1444,12 +1395,8 @@ class TritonSemantic(Generic[TensorTy]):
         ui_ptr = self.bitcast(ptr, tl.pointer_type(ui_type))
         neg = self._signbit(val)
         pos = self.not_(neg)
-        pos_ret = self.make_tensor(
-            self.builder.create_atomic_rmw(ir.ATOMIC_OP.MAX, i_ptr.handle, i_val.handle,
-                                           self.and_(mask, pos).handle, sem, scope), i_val.type)
-        neg_ret = self.make_tensor(
-            self.builder.create_atomic_rmw(ir.ATOMIC_OP.UMIN, ui_ptr.handle, ui_val.handle,
-                                           self.and_(mask, neg).handle, sem, scope), ui_val.type)
+        pos_ret = self._atomic_rmw(tt_enums.RMWOp.MAX, i_ptr, i_val, self.and_(mask, pos), sem, scope)
+        neg_ret = self._atomic_rmw(tt_enums.RMWOp.UMIN, ui_ptr, ui_val, self.and_(mask, neg), sem, scope)
         ret = self.where(pos, pos_ret, neg_ret)
         return self.bitcast(ret, sca_ty)
 
@@ -1461,13 +1408,9 @@ class TritonSemantic(Generic[TensorTy]):
         # direct call to atomic_min for integers
         if sca_ty.is_int():
             if sca_ty.is_int_signed():
-                return self.make_tensor(
-                    self.builder.create_atomic_rmw(ir.ATOMIC_OP.MIN, ptr.handle, val.handle, mask.handle, sem, scope),
-                    val.type)
+                return self._atomic_rmw(tt_enums.RMWOp.MIN, ptr, val, mask, sem, scope)
             else:
-                return self.make_tensor(
-                    self.builder.create_atomic_rmw(ir.ATOMIC_OP.UMIN, ptr.handle, val.handle, mask.handle, sem, scope),
-                    val.type)
+                return self._atomic_rmw(tt_enums.RMWOp.UMIN, ptr, val, mask, sem, scope)
         # for float
         # return atomic_smin(i_ptr, i_val) if val >= 0
         # return atomic_umax(i_ptr, i_val) if val < 0
@@ -1482,12 +1425,8 @@ class TritonSemantic(Generic[TensorTy]):
         ui_ptr = self.bitcast(ptr, tl.pointer_type(ui_type))
         neg = self._signbit(val)
         pos = self.not_(neg)
-        pos_ret = self.make_tensor(
-            self.builder.create_atomic_rmw(ir.ATOMIC_OP.MIN, i_ptr.handle, i_val.handle,
-                                           self.and_(mask, pos).handle, sem, scope), i_val.type)
-        neg_ret = self.make_tensor(
-            self.builder.create_atomic_rmw(ir.ATOMIC_OP.UMAX, ui_ptr.handle, ui_val.handle,
-                                           self.and_(mask, neg).handle, sem, scope), ui_val.type)
+        pos_ret = self._atomic_rmw(tt_enums.RMWOp.MIN, i_ptr, i_val, self.and_(mask, pos), sem, scope)
+        neg_ret = self._atomic_rmw(tt_enums.RMWOp.UMAX, ui_ptr, ui_val, self.and_(mask, neg), sem, scope)
         ret = self.where(pos, pos_ret, neg_ret)
         return self.bitcast(ret, sca_ty)
 
@@ -1496,46 +1435,40 @@ class TritonSemantic(Generic[TensorTy]):
         sem = self._str_to_sem(sem)
         scope = self._str_to_scope(scope)
         sca_ty = val.type.scalar
-        op = ir.ATOMIC_OP.FADD if sca_ty.is_floating() else ir.ATOMIC_OP.ADD
-        return self.make_tensor(self.builder.create_atomic_rmw(op, ptr.handle, val.handle, mask.handle, sem, scope),
-                                val.type)
+        op = tt_enums.RMWOp.FADD if sca_ty.is_floating() else tt_enums.RMWOp.ADD
+        return self._atomic_rmw(op, ptr, val, mask, sem, scope)
 
     def atomic_and(self, ptr: TensorTy, val: TensorTy, mask: TensorTy, sem: str, scope: str) -> TensorTy:
         ptr, val, mask = self.atom_red_typechecking_impl(ptr, val, mask, 'and')
         sem = self._str_to_sem(sem)
         scope = self._str_to_scope(scope)
-        return self.make_tensor(
-            self.builder.create_atomic_rmw(ir.ATOMIC_OP.AND, ptr.handle, val.handle, mask.handle, sem, scope), val.type)
+        return self._atomic_rmw(tt_enums.RMWOp.AND, ptr, val, mask, sem, scope)
 
     def atomic_or(self, ptr: TensorTy, val: TensorTy, mask: TensorTy, sem: str, scope: str) -> TensorTy:
         ptr, val, mask = self.atom_red_typechecking_impl(ptr, val, mask, 'or')
         sem = self._str_to_sem(sem)
         scope = self._str_to_scope(scope)
-        return self.make_tensor(
-            self.builder.create_atomic_rmw(ir.ATOMIC_OP.OR, ptr.handle, val.handle, mask.handle, sem, scope), val.type)
+        return self._atomic_rmw(tt_enums.RMWOp.OR, ptr, val, mask, sem, scope)
 
     def atomic_xor(self, ptr: TensorTy, val: TensorTy, mask: TensorTy, sem: str, scope: str) -> TensorTy:
         ptr, val, mask = self.atom_red_typechecking_impl(ptr, val, mask, 'xor')
         sem = self._str_to_sem(sem)
         scope = self._str_to_scope(scope)
-        return self.make_tensor(
-            self.builder.create_atomic_rmw(ir.ATOMIC_OP.XOR, ptr.handle, val.handle, mask.handle, sem, scope), val.type)
+        return self._atomic_rmw(tt_enums.RMWOp.XOR, ptr, val, mask, sem, scope)
 
     def atomic_xchg(self, ptr: TensorTy, val: TensorTy, mask: TensorTy, sem: str, scope: str) -> TensorTy:
         ptr, val, mask = self.atom_red_typechecking_impl(ptr, val, mask, 'xchg')
         sem = self._str_to_sem(sem)
         scope = self._str_to_scope(scope)
-        return self.make_tensor(
-            self.builder.create_atomic_rmw(ir.ATOMIC_OP.XCHG, ptr.handle, val.handle, mask.handle, sem, scope),
-            val.type)
+        return self._atomic_rmw(tt_enums.RMWOp.XCHG, ptr, val, mask, sem, scope)
 
 # ===----------------------------------------------------------------------===//
 #                               Linear Algebra
 # ===----------------------------------------------------------------------===//
 
     def _str_to_dot_input_precision(self, input_precision):
-        assert input_precision.lower() in self.builder.options.allowed_dot_input_precisions, \
-            f"input_precision must be one of {self.builder.options.allowed_dot_input_precisions}. Got {input_precision}"
+        assert input_precision.lower() in self.options.allowed_dot_input_precisions, \
+            f"input_precision must be one of {self.options.allowed_dot_input_precisions}. Got {input_precision}"
         input_precision = input_precision.upper()
         if input_precision == "TF32X3":
             input_precision = "TF32x3"
@@ -1543,7 +1476,7 @@ class TritonSemantic(Generic[TensorTy]):
             input_precision = "BF16x3"
         if input_precision == "BF16X6":
             input_precision = "BF16x6"
-        return getattr(ir.INPUT_PRECISION, input_precision)
+        return getattr(tt_enums.InputPrecision, input_precision)
 
     def dot(self, lhs: TensorTy, rhs: TensorTy, acc: TensorTy, input_precision: Optional[str],
             max_num_imprecise_acc: int, out_dtype: tl.dtype | None) -> TensorTy:
@@ -1560,7 +1493,7 @@ class TritonSemantic(Generic[TensorTy]):
             assert lhs.dtype == rhs.dtype, f"Both operands must be same dtype. Got {lhs.dtype} and {rhs.dtype}"
 
         if lhs.dtype.is_fp8e4b15() or rhs.dtype.is_fp8e4b15():
-            if "fp8e4b15" in self.builder.options.deprecated_fp8_dot_operand_dtypes:
+            if "fp8e4b15" in self.options.deprecated_fp8_dot_operand_dtypes:
                 warnings.warn(
                     "the use of fp8e4b15 is deprecated on Hopper and later architectures and can cause significant slow down. It will be removed in a future triton release"
                 )
@@ -1572,8 +1505,8 @@ class TritonSemantic(Generic[TensorTy]):
         uses_fp8e5b16 = lhs.dtype.is_fp8e5b16() or rhs.dtype.is_fp8e5b16()
         if uses_fp8e4b8 or uses_fp8e5b16:
             type_name = "fp8e4b8" if uses_fp8e4b8 else "fp8e5b16"
-            if type_name in self.builder.options.deprecated_fp8_dot_operand_dtypes:
-                arch = self.builder.options.arch
+            if type_name in self.options.deprecated_fp8_dot_operand_dtypes:
+                arch = self.options.arch
                 warnings.warn(
                     f"{type_name} is AMD gfx942 specific and not supported on {arch} so it's upcasted to fp16 and can cause significant slow down. "
                     f"Please use OCP fp8 variants on {arch} for performance")
@@ -1581,7 +1514,7 @@ class TritonSemantic(Generic[TensorTy]):
                 rhs = self.cast(rhs, tl.float16)
 
         if input_precision is None:
-            input_precision = self.builder.options.default_dot_input_precision
+            input_precision = self.options.default_dot_input_precision
 
         if out_dtype is None:
             out_dtype = tl.float32 if acc is None else acc.type.element_ty
@@ -1593,28 +1526,28 @@ class TritonSemantic(Generic[TensorTy]):
         assert lhs_rank == rhs_rank == 2 or lhs_rank == rhs_rank == 3, f"Both inputs must be either 2D or 3D; (lhs: {lhs.shape} vs rhs: {rhs.shape})"
         assert lhs.shape[-1].value == rhs.shape[
             -2].value, f"First input shape ({lhs.shape}) and second input shape {rhs.shape} are not compatible for matmul (second index of first shape ({lhs.shape[-1].value}) must be equal to first index of second shape ({rhs.shape[-2].value})"
-        assert self.builder.codegen_fns.get(
-            "min_dot_size") is not None, "target doesn't provide lower shape bounds for dot."
-        min_dot_size = self.builder.codegen_fns["min_dot_size"](lhs.type, rhs.type)
+        assert self.codegen_fns.get("min_dot_size") is not None, "target doesn't provide lower shape bounds for dot."
+        min_dot_size = self.codegen_fns["min_dot_size"](lhs.type, rhs.type)
         assert lhs.shape[-2].value >= min_dot_size[0] and lhs.shape[-1].value >= min_dot_size[2] \
             and rhs.shape[-1].value >= min_dot_size[1], \
                 f"Input shapes should have M >= {min_dot_size[0]}, N >= {min_dot_size[1]} and K >= {min_dot_size[2]}"
         if lhs.type.scalar.is_int():
             assert lhs.type.scalar == tl.int8, "only int8 supported!"
-            _0 = self.builder.get_int32(0)
+            _0 = self.ops.constant(tl.int32.to_ir(self.options), 0)
             ret_scalar_ty = tl.int32
         elif out_dtype.is_bf16():
             raise ValueError(
                 "out_dtype=bfloat16 is unsupported. Please use out_dtype=float32/float16 and cast with `.to(tl.bfloat16)`"
             )
         elif lhs.type.scalar.is_fp32() or lhs.type.scalar.is_bf16():
-            _0 = self.builder.get_fp32(0)
+            _0 = self.ops.constant(tl.float32.to_ir(self.options), 0)
             ret_scalar_ty = tl.float32
         elif lhs.type.scalar.is_fp64():
-            _0 = self.builder.get_fp64(0)
+            _0 = self.ops.constant(tl.float64.to_ir(self.options), 0)
             ret_scalar_ty = tl.float64
         else:
-            _0 = self.builder.get_fp16(0) if out_dtype.is_fp16() else self.builder.get_fp32(0)
+            _0 = self.ops.constant(tl.float16.to_ir(self.options), 0) if out_dtype.is_fp16() else self.ops.constant(
+                tl.float32.to_ir(self.options), 0)
             ret_scalar_ty = out_dtype
 
         M = lhs.type.shape[-2]
@@ -1623,7 +1556,7 @@ class TritonSemantic(Generic[TensorTy]):
         B = lhs.type.shape[0] if lhs_rank == 3 else None
         ret_ty = tl.block_type(ret_scalar_ty, [B, M, N] if B else [M, N])
         if acc is None:
-            acc_handle = self.builder.create_splat(ret_ty.to_ir(self.builder), _0)
+            acc_handle = self.ops.splat(ret_ty.to_ir(self.options), _0)
         else:
             acc_handle = acc.handle
             assert acc.type.shape == ret_ty.shape, \
@@ -1635,7 +1568,7 @@ class TritonSemantic(Generic[TensorTy]):
         # max_num_imprecise_acc only applies to fp8 -> fp32 dot on sm_90
         if max_num_imprecise_acc is None:
             if lhs.dtype.is_fp8() and rhs.dtype.is_fp8():
-                max_num_imprecise_acc = self.builder.options.max_num_imprecise_acc_default
+                max_num_imprecise_acc = self.options.max_num_imprecise_acc_default
             else:
                 max_num_imprecise_acc = 0
         else:
@@ -1643,10 +1576,11 @@ class TritonSemantic(Generic[TensorTy]):
                 raise ValueError(f"max_num_imprecise_acc ({max_num_imprecise_acc}) must be <= K ({K})")
 
         return self.make_tensor(
-            self.builder.create_dot(lhs.handle, rhs.handle, acc_handle, input_precision, max_num_imprecise_acc), ret_ty)
+            self.tt.dot(lhs.handle, rhs.handle, acc_handle, input_precision=input_precision,
+                        max_num_imprecise_acc=max_num_imprecise_acc), ret_ty)
 
     def _str_to_fp_type(self, float_format: str):
-        ty_enum = getattr(ir.ScaleDotElemTypeTY, float_format.upper(), None)
+        ty_enum = getattr(tt_enums.ScaleDotElemType, float_format.upper(), None)
         if ty_enum is None:
             raise ValueError(f"Invalid float format: {float_format}.")
         return ty_enum
@@ -1676,9 +1610,9 @@ class TritonSemantic(Generic[TensorTy]):
                 return scale.type.shape
             return None
 
-        return ir.deduce_scale_factor(lhs.type.shape, _to_scale_handle(lhs_scale), self._str_to_fp_type(lhs_format),
-                                      lhs_k_pack, rhs.type.shape, _to_scale_handle(rhs_scale),
-                                      self._str_to_fp_type(rhs_format), rhs_k_pack)
+        return deduce_scale_factor(lhs.type.shape, _to_scale_handle(lhs_scale), self._str_to_fp_type(lhs_format),
+                                   lhs_k_pack, rhs.type.shape, _to_scale_handle(rhs_scale),
+                                   self._str_to_fp_type(rhs_format), rhs_k_pack)
 
     def verify_scaled_shape(self, M, N, K, lhs_scale, rhs_scale, scale_factor):
         if lhs_scale is not None:
@@ -1728,14 +1662,16 @@ class TritonSemantic(Generic[TensorTy]):
             K = K * PACKED_A
         if not rhs_k_pack:
             N = N * PACKED_B
-        ret_ty = tl.block_type(out_dtype, [B, M, N] if B else [M, N])
-        _0 = self.builder.get_fp32(0)
+        shape = [B, M, N] if B else [M, N]
+        ret_ty = tl.block_type(out_dtype, shape) if acc is None else acc.type
+        result_ty = ret_ty.to_ir(self.options)
+        zero = self.ops.constant(tl.float32.to_ir(self.options), 0)
         if acc is None:
-            acc_handle = self.builder.create_splat(ret_ty.to_ir(self.builder), _0)
+            acc_handle = self.ops.splat(result_ty, zero)
         else:
             acc_handle = acc.handle
-            assert acc.type.shape == ret_ty.shape, \
-                f"expected accumulator shape {ret_ty.shape}, got {acc.type.shape}"
+            assert acc.type.shape == shape, \
+                f"expected accumulator shape {shape}, got {acc.type.shape}"
             assert acc.type.element_ty == out_dtype, \
                 f"expected accumulator dtype {out_dtype}, got {acc.type.element_ty}; " \
                 f"pass out_dtype={acc.type.element_ty} to use this accumulator dtype"
@@ -1747,8 +1683,9 @@ class TritonSemantic(Generic[TensorTy]):
         self.verify_scaled_shape(M, N, K, None if lhs_scale_is_none else lhs_scale,
                                  None if rhs_scale_is_none else rhs_scale, scale_factor)
         return self.make_tensor(
-            self.builder.create_dot_scaled(lhs.handle, lhs_scale_handle, lhs_format_enum, rhs.handle, rhs_scale_handle,
-                                           rhs_format_enum, fast_math, lhs_k_pack, rhs_k_pack, acc_handle), ret_ty)
+            self.tt.dot_scaled(result_ty, lhs.handle, rhs.handle, acc_handle, lhs_format_enum, rhs_format_enum,
+                               fast_math, a_scale=lhs_scale_handle, b_scale=rhs_scale_handle, lhs_k_pack=lhs_k_pack,
+                               rhs_k_pack=rhs_k_pack), ret_ty)
 
 # ===----------------------------------------------------------------------===//
 #                               Indexing
@@ -1768,7 +1705,7 @@ class TritonSemantic(Generic[TensorTy]):
         else:
             condition, _ = self.broadcast_impl_value(condition, x)
         ret_ty = x.type
-        return self.make_tensor(self.builder.create_select(condition.handle, x.handle, y.handle), ret_ty)
+        return self.make_tensor(self.arith.select(condition.handle, x.handle, y.handle), ret_ty)
 
 # ===----------------------------------------------------------------------===//
 #                               Reduction
@@ -1793,12 +1730,12 @@ class TritonSemantic(Generic[TensorTy]):
         ret_shape = [s for i, s in enumerate(shape) if i != axis]
         assert all(t.type.shape == shape for t in inputs), "all reduction inputs must have the same shape"
 
-        reduce_op = self.builder.create_reduce([t.handle for t in inputs], axis)
+        reduce_op = _ir.reduce([t.handle for t in inputs], axis)
         region_builder_fn(reduce_op)
         assert reduce_op.verify()
 
         return tuple(
-            self.wrap_tensor(reduce_op.get_result(i), inputs[i].type.scalar, ret_shape) for i in range(len(inputs)))
+            self.wrap_tensor(reduce_op.results[i], inputs[i].type.scalar, ret_shape) for i in range(len(inputs)))
 
 # ===----------------------------------------------------------------------===
 #                               Associative Scan
@@ -1817,11 +1754,11 @@ class TritonSemantic(Generic[TensorTy]):
         for t in inputs:
             assert t.type.shape == shape, "all scan inputs must have the same shape"
 
-        scan_op = self.builder.create_scan([t.handle for t in inputs], axis, reverse)
+        scan_op = _ir.scan([t.handle for t in inputs], axis, reverse)
         region_builder_fn(scan_op)
         assert scan_op.verify()
 
-        return tuple(self.wrap_tensor(scan_op.get_result(i), inputs[i].type.scalar, shape) for i in range(len(inputs)))
+        return tuple(self.wrap_tensor(scan_op.results[i], inputs[i].type.scalar, shape) for i in range(len(inputs)))
 
 # ===----------------------------------------------------------------------===
 #                               Gather
@@ -1842,7 +1779,7 @@ class TritonSemantic(Generic[TensorTy]):
                 continue
             assert index.type.shape[d] == src.type.shape[d], f"index dim {axis} must match the corresponding source dim"
 
-        gather = self.builder.create_gather(src.handle, index.handle, axis)
+        gather = self.tt.gather(src.handle, index.handle, axis)
         return self.wrap_tensor(gather, src.type.scalar, index.type.shape)
 
 # ===----------------------------------------------------------------------===
@@ -1865,15 +1802,13 @@ class TritonSemantic(Generic[TensorTy]):
 
         assert len(inputs) > 0, "map_elementwise must have at least 1 input tensor"
         result_types = [inputs[0].type.with_element_ty(ty.scalar) for ty in result_types]
-        elementwise_op = self.builder.create_map_elementwise(
-            [t.handle for t in inputs],
-            [ty.to_ir(self.builder) for ty in result_types],
-            pack,
-        )
+        results = self.tt.map_elementwise([ty.to_ir(self.options) for ty in result_types], [t.handle for t in inputs],
+                                          pack)
+        elementwise_op = _ir.defining_op(results)
         region_builder_fn(elementwise_op)
         assert elementwise_op.verify()
 
-        return tuple(self.make_tensor(elementwise_op.get_result(i), ty) for i, ty in enumerate(result_types))
+        return tuple(self.make_tensor(elementwise_op.results[i], ty) for i, ty in enumerate(result_types))
 
 
 # ===----------------------------------------------------------------------===
@@ -1889,35 +1824,35 @@ class TritonSemantic(Generic[TensorTy]):
             if not mask.type.scalar.is_bool():
                 raise ValueError("Mask must have boolean scalar type")
             mask = mask.handle
-        return self.make_tensor(self.builder.create_histogram(input.handle, num_bins, mask),
-                                tl.block_type(tl.int32, [num_bins]))
+        ret_ty = tl.block_type(tl.int32, [num_bins])
+        return self.make_tensor(self.tt.histogram(ret_ty.to_ir(self.options), input.handle, mask=mask), ret_ty)
 
     def multiple_of(self, x: TensorTy, values: List[int]) -> TensorTy:
         if max(1, len(x.shape)) != len(values):
             raise ValueError("Shape of input to multiple_of does not match the length of values")
-        x.handle.set_attr("tt.divisibility", ir.make_attr(values, x.handle.get_context()))
+        _ir.set_hint(x.handle, "tt.divisibility", values)
         return x
 
     def max_contiguous(self, x: TensorTy, values: List[int]) -> TensorTy:
         if len(x.shape) != len(values):
             raise ValueError("Shape of input to max_contiguous does not match the length of values")
-        x.handle.set_attr("tt.contiguity", ir.make_attr(values, x.handle.get_context()))
+        _ir.set_hint(x.handle, "tt.contiguity", values)
         return x
 
     def max_constancy(self, x: TensorTy, values: List[int]) -> TensorTy:
         if len(x.shape) != len(values):
             raise ValueError("Shape of input to max_constancy does not match the length of values")
-        x.handle.set_attr("tt.constancy", ir.make_attr(values, x.handle.get_context()))
+        _ir.set_hint(x.handle, "tt.constancy", values)
         return x
 
     def debug_barrier(self) -> TensorTy:
-        return self.make_tensor(self.builder.create_barrier(), tl.void)
+        return self.make_tensor(self.ttg.barrier(ttg_enums.AddrSpace.All), tl.void)
 
     def grid_dependency_wait(self) -> None:
-        self.builder.create_grid_dependency_wait()
+        self.tt.grid_dependency_wait()
 
     def grid_dependency_launch_dependents(self) -> None:
-        self.builder.create_grid_dependency_launch_dependents()
+        self.tt.grid_dependency_launch_dependents()
 
     def device_print(self, prefix: str, args: List[TensorTy], hex: bool) -> TensorTy:
         # It makes sense visually for prefix to end in ": "; make it so.  Also,
@@ -1931,38 +1866,37 @@ class TritonSemantic(Generic[TensorTy]):
 
         new_args = [arg.handle for arg in args]
         is_signed = [arg.dtype.is_int_signed() for arg in args]
-        return self.make_tensor(self.builder.create_print(prefix, hex, new_args, is_signed), tl.void)
+        return self.make_tensor(self.tt.print_(prefix, hex, new_args, is_signed), tl.void)
 
     def device_assert(self, cond: TensorTy, msg: str, mask: Optional[TensorTy]) -> TensorTy:
-        if not self.builder.options.debug:
+        if not self.options.debug:
             return
         if mask is not None:
             cond = self.or_(cond, self.not_(mask))
-        return self.make_tensor(self.builder.create_assert(cond.handle, msg), tl.void)
+        return self.make_tensor(self.tt.assert_(cond.handle, msg), tl.void)
 
     def assume(self, cond) -> TensorTy:
-        return self.make_tensor(self.builder.create_assume(cond.handle), tl.void)
+        return self.make_tensor(self.ops.assume(cond.handle), tl.void)
 
     def _convert_elem_to_ir_value(self, elem, require_i64):
         if isinstance(elem, int):
             elem = tl.constexpr(elem)
         if isinstance(elem, tl.constexpr):
             if isinstance(elem.value, bool):
-                return self.builder.get_int1(elem.value)
+                return self.ops.constant(tl.int1.to_ir(self.options), elem.value)
             if require_i64:
                 assert -2**63 <= elem.value < 2**63, \
                     f"Expected a signed 64-bit integer, but {elem.value} is out of range"
-                return self.builder.get_int64(elem.value)
+                return self.ops.constant(tl.int64.to_ir(self.options), elem.value)
             else:
                 assert -2**31 <= elem.value < 2**31, \
                     f"Expected a signed 32-bit integer, but {elem.value} is out of range"
-                return self.builder.get_int32(elem.value)
+                return self.ops.constant(tl.int32.to_ir(self.options), elem.value)
         elif isinstance(elem, tl.tensor):
             assert elem.numel.value == 1, "Expected a scalar in shape/strides/offsets"
             assert elem.dtype.is_int(), "Expected an integer scalar type in shape/strides/offsets"
             if elem.dtype != tl.int64 and require_i64:
-                return self.builder.create_int_cast(elem.handle, self.builder.get_int64_ty(),
-                                                    elem.dtype.is_int_signed())
+                return self.ops.int_cast(elem.handle, tl.int64.to_ir(self.options), elem.dtype.is_int_signed())
             elif elem.dtype == tl.int64 and not require_i64:
                 assert False, "Expected a 32-bit integer; add a `.to(tl.int32)` to convert the value"
             return elem.handle
@@ -2028,7 +1962,7 @@ class TritonSemantic(Generic[TensorTy]):
         shape = [self.make_scalar(x, tl.int32) for x in shape]
         strides = [self.make_scalar(tl._unwrap_if_constexpr(x), tl.int64) for x in strides]
 
-        if getattr(self.builder.options, "enable_iisan", False):
+        if getattr(self.options, "enable_iisan", False):
             self._iisan_check_tensor_descriptor_alignment(base, strides, elem_size, stride_sources)
 
         # Check whether `block_shape` is static
@@ -2041,10 +1975,10 @@ class TritonSemantic(Generic[TensorTy]):
 
         padding = self._str_to_padding_option(padding_option)
 
-        if base.type.element_ty.is_int() and padding == ir.PADDING_OPTION.PAD_NAN:
+        if base.type.element_ty.is_int() and padding == tt_enums.PaddingOption.PAD_NAN:
             raise ValueError("Padding option `nan` is not supported for integer blocks")
 
-        handle = self.builder.create_make_tensor_descriptor(base_handle, [s.handle for s in shape],
-                                                            [s.handle for s in strides], block_shape, is_signed_int,
-                                                            padding)
+        desc_ty = self.ops.descriptor_type(type.to_ir(self.options), is_signed_int)
+        handle = self.tt.make_tensor_descriptor(desc_ty, base_handle, [s.handle for s in shape],
+                                                [s.handle for s in strides], padding=padding)
         return tl.tensor_descriptor(handle, shape, strides, type)

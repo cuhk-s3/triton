@@ -6,7 +6,7 @@ def memrealtime(_semantic=None):
     """
     Returns a 64-bit real time-counter value
     """
-    target_arch = _semantic.builder.options.arch
+    target_arch = _semantic.options.arch
     asm_str = """s_memrealtime $0
                  s_waitcnt vmcnt(0)"""
     if 'gfx11' in target_arch:
@@ -38,7 +38,7 @@ def smid(_semantic=None):
     RDNA (gfx11xx/gfx12xx): reads WGP_ID from HW_REG_HW_ID1
     (register 23).  Values are unique only within a shader array.
     """
-    target_arch = _semantic.builder.options.arch
+    target_arch = _semantic.options.arch
     if 'gfx9' in target_arch:
         # HW_REG_HW_ID (reg 4), bits [15:8]:
         #   [11:8]  CU_ID  (4 bits)
@@ -63,10 +63,10 @@ def smid(_semantic=None):
 
 @core.builtin
 def num_threads(_semantic=None):
-    opts = _semantic.builder.options
+    opts = _semantic.options
     return core.constexpr(opts.num_warps * opts.warp_size)
 
 
 @core.builtin
 def num_warps(_semantic=None):
-    return core.constexpr(_semantic.builder.options.num_warps)
+    return core.constexpr(_semantic.options.num_warps)

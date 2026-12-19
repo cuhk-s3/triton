@@ -1,53 +1,66 @@
 from __future__ import annotations
+
 import inspect
 import math
-from typing import Callable, TypeVar, List, TYPE_CHECKING, Tuple
-from functools import wraps
 import warnings
+from functools import wraps
+from typing import TYPE_CHECKING, Callable, List, Tuple, TypeVar
+
+from triton._C.mlir.dialects import ttng_ops as ttng
+from triton.experimental.gluon.language import _ir as ir
 
 if TYPE_CHECKING:
-    from triton._C.libtriton.gluon_ir import GluonOpBuilder
+
     from ._semantic import GluonSemantic
 
-from ._layouts import (SharedLayout, DistributedLayout, BlockedLayout, DotOperandLayout, AutoLayout, CoalescedLayout,
-                       SharedLinearLayout, _get_shape_per_cta)
-from triton._C.libtriton import ir
 import triton.language.core as tl_core
+from triton._C.mlir.ir import RankedTensorType, Type, Value
+from triton.language.core import _CachePolicy as CachePolicy
 from triton.language.core import (
-    _CachePolicy as CachePolicy,
     _normalize_cache_policy,
+    _unwrap_if_constexpr,
+    _unwrap_shape,
     aggregate_replace,
-    base_value,
     base_type,
+    base_value,
+    bfloat16,
+    block_type,  # TODO: block type with layout info
     constexpr,
     dtype,
-    block_type,  # TODO: block type with layout info
-    pointer_type,
-    void,
+    float8e4b8,
+    float8e4b15,
+    float8e4nv,
+    float8e5,
+    float8e5b16,
+    float16,
+    float32,
+    float64,
     int1,
     int8,
     int16,
     int32,
     int64,
-    uint8,
-    uint16,
-    uint32,
-    uint64,
-    float8e5,
-    float8e5b16,
-    float8e4nv,
-    float8e4b8,
-    float8e4b15,
-    float16,
-    bfloat16,
-    float32,
-    float64,
-    _unwrap_if_constexpr,
-    _unwrap_shape,
+    pointer_type,
     static_range,
     tensor,
     tuple,
     tuple_type,
+    uint8,
+    uint16,
+    uint32,
+    uint64,
+    void,
+)
+
+from ._layouts import (
+    AutoLayout,
+    BlockedLayout,
+    CoalescedLayout,
+    DistributedLayout,
+    DotOperandLayout,
+    SharedLayout,
+    SharedLinearLayout,
+    _get_shape_per_cta,
 )
 
 # We define __all__ only to appease the python linter, these are not used in
@@ -240,10 +253,10 @@ class distributed_type(block_type):
                 shape
             ) == layout.rank, f"tensor shape and layout rank mismatch: shape={shape}, layout={layout}, shape rank={len(shape)}, layout rank={layout.rank}"
 
-    def to_ir(self, builder: ir.builder) -> ir.type:
-        elem_ty = self.element_ty.to_ir(builder)
-        layout = self.layout._to_ir(builder)
-        return builder.get_distributed_ty(elem_ty, self.shape, layout)
+    def to_ir(self, options=None) -> Type:
+        elem_ty = self.element_ty.to_ir(options)
+        layout = self.layout._to_ir()
+        return RankedTensorType.get(self.shape, elem_ty, layout)
 
     def mangle(self) -> str:
         elt = self.scalar.mangle()
@@ -272,20 +285,20 @@ class shared_memory_descriptor_type(base_type):
         self.alloc_shape = alloc_shape
         assert isinstance(layout, SharedLayout)
 
-    def to_ir(self, builder: GluonOpBuilder) -> None:
-        return builder.get_shared_mem_desc_ty(
-            self.element_ty.to_ir(builder),
+    def to_ir(self, options=None) -> Type:
+        return ir.memdesc(
+            self.element_ty.to_ir(options),
             self.shape,
-            self.layout._to_ir(builder),
+            self.layout._to_ir(),
             self.alloc_shape,
         )
 
-    def _unflatten_ir(self, handles: List[ir.Value], cursor: int) -> Tuple[shared_memory_descriptor, int]:
+    def _unflatten_ir(self, handles: List[Value], cursor: int) -> Tuple[shared_memory_descriptor, int]:
         value = shared_memory_descriptor(handles[cursor], self.element_ty, self.shape, self.layout, self.alloc_shape)
         return value, cursor + 1
 
-    def _flatten_ir_types(self, builder: GluonOpBuilder, out: List[ir.type]) -> None:
-        out.append(self.to_ir(builder))
+    def _flatten_ir_types(self, options, out: List[Type]) -> None:
+        out.append(self.to_ir(options))
 
     def __str__(self) -> str:
         return f"shared_memory_descriptor<{self.element_ty}, {self.shape}, {self.layout}, {self.alloc_shape}>"
@@ -375,10 +388,11 @@ class shared_memory_descriptor(base_value):
         self.handle = handle
         self.type = shared_memory_descriptor_type(element_ty, shape, layout, alloc_shape)
 
-    def _set_name(self, builder: ir.builder, name: str) -> None:
-        self.handle.set_loc(builder.create_name_loc(name, self.handle.get_loc()))
+    def _set_name(self, name: str) -> None:
+        from triton.language._ir import set_name
+        set_name(self.handle, name)
 
-    def _flatten_ir(self, handles: List[ir.value]) -> None:
+    def _flatten_ir(self, handles: List[Value]) -> None:
         handles.append(self.handle)
 
     @property
@@ -789,7 +803,7 @@ def barrier(*, cluster: bool = False, _semantic=None):
     num_ctas = _unwrap_if_constexpr(_semantic.num_ctas())
     if num_ctas == 1 or not cluster:
         return _semantic.debug_barrier()
-    _semantic.builder.create_cluster_barrier()
+    ttng.cluster_barrier(relaxed=False)
 
 
 @builtin

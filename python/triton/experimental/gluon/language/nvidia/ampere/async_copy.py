@@ -1,6 +1,8 @@
-from ..._semantic import _check
+from triton._C.mlir.dialects import ttg_ops as ttg
+from triton._C.mlir.dialects import ttng_ops as ttng
+
 from ..._core import _normalize_cache_policy, _unwrap_if_constexpr, builtin
-from triton._C.libtriton import ir
+from ..._semantic import _check
 
 __all__ = [
     "async_copy_global_to_shared",
@@ -29,7 +31,7 @@ def async_load(smem, pointer, mask=None, cache_modifier=None, eviction_policy=No
     """
     mask = _unwrap_if_constexpr(mask)
     cache_policy = _normalize_cache_policy(cache_policy, cache_modifier, eviction_policy)
-    cache_policy = cache_policy._to_ir(_semantic.builder)
+    cache_policy = cache_policy._to_ir()
     volatile = _unwrap_if_constexpr(volatile)
     if mask is not None:
         pointer, mask = _semantic.broadcast_impl_value(pointer, mask)
@@ -37,9 +39,9 @@ def async_load(smem, pointer, mask=None, cache_modifier=None, eviction_policy=No
         smem.shape == pointer.shape, lambda:
         f"expected smem shape to match pointer shape but got smem.shape = {smem.shape}, pointer.shape = {pointer.shape}"
     )
-    mask_handle = mask.handle if mask is not None else ir.value()
-    _semantic.builder.create_async_copy_global_to_local(smem.handle, pointer.handle, mask_handle, ir.value(),
-                                                        cache_policy, volatile)
+    mask_handle = mask.handle if mask is not None else None
+    ttg.async_copy_global_to_local(pointer.handle, smem.handle, mask=mask_handle, other=None, cache_policy=cache_policy,
+                                   is_volatile=volatile, contiguity=1)
 
 
 @builtin
@@ -57,7 +59,7 @@ def mbarrier_arrive(mbarrier, increment_count=True, _semantic=None):
         increment_count (bool): Whether to increment the arrival count. Defaults to True.
     """
     increment_count = _unwrap_if_constexpr(increment_count)
-    _semantic.builder.create_async_copy_mbarrier_arrive(mbarrier.handle, increment_count)
+    ttng.async_copy_mbarrier_arrive(mbarrier.handle, no_increment=not increment_count)
 
 
 @builtin
@@ -67,7 +69,7 @@ def commit_group(_semantic=None):
 
     This finalizes a set of asynchronous copy operations.
     """
-    _semantic.builder.create_async_commit_group()
+    ttg.async_commit_group([])
 
 
 @builtin
@@ -79,4 +81,4 @@ def wait_group(num_outstanding=0, _semantic=None):
         num_outstanding (int): Wait until `num_outstanding` or less async copy groups in-flight. Defaults to 0.
     """
     num_outstanding = _unwrap_if_constexpr(num_outstanding)
-    _semantic.builder.create_async_wait_group(num_outstanding)
+    ttg.async_wait([], num_outstanding)

@@ -12,8 +12,34 @@ overriding the compiler.py pipeline entirely or inserting passes and custom ops 
 - Instrumentation and analysis passes
 - Specialized per kernel passes (e.g. kernel/model specific warp specialization)
 
-Custom passes/ops are implemented as a shared library that is loaded by Triton at JIT compile/runtime. The plugins can be implement entirely out of tree or in the Triton source tree as
-long as the libtriton.so is linked to the plugin and the Triton include passes are used to build the plugin.
+## Building operations in Python
+
+Rebuild native plugins against `TRITON_PLUGIN_API_VERSION` 3. Remove the
+`ops` and `numOps` fields from `PluginInfo` initializers, along with any
+`OpInfo` tables and `AddOpCallback` implementations. Keep native dialect
+registration and lowering passes. Register them once before creating compiler
+contexts with `ir.extend_dialects_with(path)` and
+`passes.plugin.extend_with(path)` from `triton._C.libtriton` as needed.
+
+Move operation construction into a Python builtin. The frontend supplies the
+active insertion point and source location. For example, the sample plugin's
+floating-point addition now uses the upstream arithmetic dialect directly.
+
+```python
+import triton.language as tl
+from triton.language.core import builtin
+from triton._C.mlir.dialects import arith
+
+@builtin
+def custom_op(x, _semantic=None):
+    return tl.tensor(arith.addf(x.handle, x.handle), x.type)
+```
+
+For a plugin dialect, generate OpViews from its TableGen definitions with
+`mlir-tblgen -gen-python-op-bindings -bind-dialect=<name>`. Use the bundled
+MLIR Python runtime for those views. Where a constructor is unavailable,
+`triton._C.mlir.ir.Operation.create` accepts the registered operation name,
+operands, result types and attributes.
 
 ## Example 1: Developing a custom pass and running triton-opt to inspect the modified IR
 ``` bash

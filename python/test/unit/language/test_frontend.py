@@ -181,7 +181,7 @@ def test_chained_comparison_scalar_promotion():
 
     # The middle literal remains a constexpr for the second comparison.
     module = run_parser(kernel, args=(MockTensor(tl.int8), ))
-    assert module.str_nodebug().count("arith.cmpi") == 1
+    assert module.operation.get_asm().count("arith.cmpi") == 1
 
 
 def test_chained_comparison_scalar_out_of_range():
@@ -234,7 +234,7 @@ def test_comparison_scalar_promotion(op, reverse, typed_scalar, dtype, value, sc
         anchor(result)
 
     module = run_parser(kernel, args=(MockTensor(dtype), value, scalar_dtype, op, reverse, typed_scalar))
-    comparisons = [line for line in module.str_nodebug().splitlines() if "arith.cmp" in line]
+    comparisons = [line for line in module.operation.get_asm().splitlines() if "arith.cmp" in line]
     assert len(comparisons) == 1
     expected_dtype = strong_dtype if typed_scalar else weak_dtype
     assert f"tensor<8x{expected_dtype}>" in comparisons[0]
@@ -387,7 +387,7 @@ def test_ternary_math_scalar_precision(op, scalar_arg):
         anchor(result)
 
     module = run_parser(kernel, args=(MockTensor(tl.float16), MockTensor(tl.float64), op, scalar_arg))
-    constants = re.findall(r"arith.constant ([^ ]+) : f64", module.str_nodebug())
+    constants = re.findall(r"arith.constant ([^ ]+) : f64", module.operation.get_asm())
     assert any(float(value) == 1.0 + 2.0**-30 for value in constants)
 
 

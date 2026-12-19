@@ -1,28 +1,39 @@
 from __future__ import annotations
 
-import math
-from warnings import warn
-from contextlib import contextmanager
-from enum import Enum
-from functools import wraps, cached_property
-import typing
-from typing import Union, Callable, List, Sequence, TypeVar, Optional, Tuple, TYPE_CHECKING
-from dataclasses import dataclass
 import builtins
+import inspect
+import math
+import typing
+from dataclasses import dataclass
+from enum import Enum
+from functools import cached_property, wraps
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple, TypeVar, Union
+from warnings import warn
+
+from triton._C.mlir.dialects import tt_enums
+
 from .. import knobs
+from .._C.mlir import ir
+from .._C.mlir.dialects import tt_ops as tt
 from .._instrumentation import is_enabled
 from ..runtime.jit import JITCallable
-import inspect
+from . import _ir
 
-from .._C.libtriton import ir
-from .._utils import TRITON_MAX_TENSOR_NUMEL, validate_block_shape, get_primitive_bitwidth, _tuple_create
-from .._utils import CAT_CAN_REORDER_WARNING, RESHAPE_CAN_REORDER_WARNING, warn_once
+from .._utils import (
+    CAT_CAN_REORDER_WARNING,
+    RESHAPE_CAN_REORDER_WARNING,
+    TRITON_MAX_TENSOR_NUMEL,
+    _tuple_create,
+    get_primitive_bitwidth,
+    validate_block_shape,
+    warn_once,
+)
 
 T = TypeVar('T', bound=Callable)
 
 TRITON_BUILTIN = "__triton_builtin__"
 
-PropagateNan = ir.PROPAGATE_NAN
+PropagateNan = tt_enums.PropagateNan
 
 
 def must_use_result(x, s=True):
@@ -159,10 +170,10 @@ class base_value:
     """
     type: base_type
 
-    def _set_name(self, builder: ir.builder, name: str) -> None:
+    def _set_name(self, name: str) -> None:
         raise NotImplementedError
 
-    def _flatten_ir(self, handles: List[ir.value]) -> None:
+    def _flatten_ir(self, handles: List[ir.Value]) -> None:
         """Flatten frontend value into a sequence of mlir handles, which are appended
         to the output list
         """
@@ -177,7 +188,7 @@ class base_type:
     def __ne__(self, other) -> bool:
         return not (self == other)
 
-    def _unflatten_ir(self, handles: List[ir.value], cursor: int) -> Tuple[base_value, int]:
+    def _unflatten_ir(self, handles: List[ir.Value], cursor: int) -> Tuple[base_value, int]:
         """Build a frontend value with the current dtype, wrapping a list of existing handles.
         cursor is the index of the first handle relevant to this value, and the function
         should return the updated cursor position after any handles consumed by the created value.
@@ -187,7 +198,7 @@ class base_type:
     def mangle(self) -> str:
         raise NotImplementedError(f"NYI: Type mangling for type {self.__class__}")
 
-    def _flatten_ir_types(self, builder: ir.builder, out: List[ir.type]) -> None:
+    def _flatten_ir_types(self, options, out: List[ir.Type]) -> None:
         raise NotImplementedError
 
 
@@ -212,10 +223,10 @@ class constexpr_type(base_type):
             val = repr(self.value)
         return f"c{val}"
 
-    def _flatten_ir_types(self, builder: ir.builder, out: List[ir.type]) -> None:
+    def _flatten_ir_types(self, options, out: List[ir.Type]) -> None:
         return
 
-    def _unflatten_ir(self, handles: List[ir.value], cursor: int) -> Tuple[base_value, int]:
+    def _unflatten_ir(self, handles: List[ir.Value], cursor: int) -> Tuple[base_value, int]:
         return constexpr(self.value), cursor
 
 
@@ -236,10 +247,10 @@ class constexpr(base_value):
     def __hash__(self):
         return hash((self.value, self.type))
 
-    def _set_name(self, builder: ir.builder, name: str) -> None:
+    def _set_name(self, name: str) -> None:
         return
 
-    def _flatten_ir(self, handles: List[ir.value]) -> None:
+    def _flatten_ir(self, handles: List[ir.Value]) -> None:
         return
 
     def __index__(self):
@@ -590,45 +601,45 @@ class dtype(base_type):
     def scalar(self):
         return self
 
-    def _flatten_ir_types(self, builder: ir.builder, out: List[ir.type]) -> None:
-        out.append(self.to_ir(builder))
+    def _flatten_ir_types(self, options, out: List[ir.Type]) -> None:
+        out.append(self.to_ir(options))
 
-    def to_ir(self, builder: ir.builder) -> ir.type:
+    def to_ir(self, options=None) -> ir.Type:
         if self.name.startswith("fp8"):
-            if hasattr(builder, "options") and self.name not in builder.options.supported_fp8_dtypes:
+            if options is not None and self.name not in options.supported_fp8_dtypes:
                 raise ValueError(f'type {self} not supported in this architecture. '
-                                 f'The supported fp8 dtypes are {builder.options.supported_fp8_dtypes}')
+                                 f'The supported fp8 dtypes are {options.supported_fp8_dtypes}')
 
         if self.name == 'void':
-            return builder.get_void_ty()
+            return ir.NoneType.get()
         elif self.name == 'int1':
-            return builder.get_int1_ty()
+            return ir.IntegerType.get_signless(1)
         elif self.name in ('int8', 'uint8'):
-            return builder.get_int8_ty()
+            return ir.IntegerType.get_signless(8)
         elif self.name in ('int16', 'uint16'):
-            return builder.get_int16_ty()
+            return ir.IntegerType.get_signless(16)
         elif self.name in ('int32', 'uint32'):
-            return builder.get_int32_ty()
+            return ir.IntegerType.get_signless(32)
         elif self.name in ('int64', 'uint64'):
-            return builder.get_int64_ty()
+            return ir.IntegerType.get_signless(64)
         elif self.name == 'fp8e5':
-            return builder.get_fp8e5_ty()
+            return ir.Float8E5M2Type.get()
         elif self.name == 'fp8e5b16':
-            return builder.get_fp8e5b16_ty()
+            return ir.Float8E5M2FNUZType.get()
         elif self.name == 'fp8e4nv':
-            return builder.get_fp8e4nv_ty()
+            return ir.Float8E4M3FNType.get()
         elif self.name == 'fp8e4b8':
-            return builder.get_fp8e4b8_ty()
+            return ir.Float8E4M3FNUZType.get()
         elif self.name == 'fp8e4b15':
-            return builder.get_fp8e4b15_ty()
+            return ir.IntegerType.get_signless(8)
         elif self.name == 'fp16':
-            return builder.get_half_ty()
+            return ir.F16Type.get()
         elif self.name == 'bf16':
-            return builder.get_bf16_ty()
+            return ir.BF16Type.get()
         elif self.name == 'fp32':
-            return builder.get_float_ty()
+            return ir.F32Type.get()
         elif self.name == 'fp64':
-            return builder.get_double_ty()
+            return ir.F64Type.get()
         raise ValueError(f'fail to convert {self} to ir type')
 
     def __str__(self):
@@ -651,7 +662,7 @@ class dtype(base_type):
         """Output of repr needs to be an evaluatable expression"""
         return f'triton.language.{self.codegen_name()}'
 
-    def _unflatten_ir(self, handles: List[ir.value], cursor: int) -> Tuple[base_value, int]:
+    def _unflatten_ir(self, handles: List[ir.Value], cursor: int) -> Tuple[base_value, int]:
         return tensor(handles[cursor], self), cursor + 1
 
     def mangle(self) -> str:
@@ -687,10 +698,11 @@ class pointer_type(dtype):
         self.const = const
         self.name = f'pointer<{element_ty}>' if not const else f'const_pointer<{element_ty}>'
 
-    def to_ir(self, builder: ir.builder) -> ir.pointer_type:
+    def to_ir(self, options=None) -> ir.Type:
         # const pointers live in the constant address space.
         address_space = "constant" if self.const else self.address_space
-        return builder.get_ptr_ty(self.element_ty.to_ir(builder), address_space)
+        element = self.element_ty.to_ir(options)
+        return ir.Type.parse(f'!tt.ptr<{element}, "{address_space}">')
 
     def __str__(self):
         return self.name
@@ -735,8 +747,8 @@ class block_type(dtype):
         self.numel = validate_block_shape(self.shape)
         self.name = f'<{self.shape}, {self.element_ty}>'
 
-    def to_ir(self, builder: ir.builder) -> ir.block_type:
-        return builder.get_block_ty(self.element_ty.to_ir(builder), self.shape)
+    def to_ir(self, options=None) -> ir.RankedTensorType:
+        return ir.RankedTensorType.get(self.shape, self.element_ty.to_ir(options))
 
     def __str__(self):
         return self.name
@@ -790,9 +802,9 @@ class tuple_type(base_type):
     def __iter__(self):
         return iter(self.types)
 
-    def _flatten_ir_types(self, builder: ir.builder, out: List[ir.type]):
+    def _flatten_ir_types(self, options, out: List[ir.Type]):
         for ty in self.types:
-            ty._flatten_ir_types(builder, out)
+            ty._flatten_ir_types(options, out)
 
     def __getitem__(self, index: int) -> dtype:
         return self.types[index]
@@ -800,7 +812,7 @@ class tuple_type(base_type):
     def __eq__(self, other):
         return type(self) is type(other) and self.types == other.types and self.fields == other.fields
 
-    def _unflatten_ir(self, handles: List[ir.value], cursor: int) -> Tuple[tuple, int]:
+    def _unflatten_ir(self, handles: List[ir.Value], cursor: int) -> Tuple[tuple, int]:
         values = []
         for ty in self.types:
             value, cursor = ty._unflatten_ir(handles, cursor)
@@ -902,10 +914,10 @@ class tensor(base_value):
         self.dtype = type.scalar
         self.shape = tuple([constexpr(s) for s in self.shape])
 
-    def _set_name(self, builder: ir.builder, name: str) -> None:
-        self.handle.set_loc(builder.create_name_loc(name, self.handle.get_loc()))
+    def _set_name(self, name: str) -> None:
+        _ir.set_name(self.handle, name)
 
-    def _flatten_ir(self, handles: List[ir.value]) -> None:
+    def _flatten_ir(self, handles: List[ir.Value]) -> None:
         handles.append(self.handle)
 
     def __str__(self) -> str:
@@ -1375,16 +1387,16 @@ class tuple(base_value):
     def __len__(self):
         return len(self.values)
 
-    def _set_name(self, builder: ir.builder, name: str) -> None:
+    def _set_name(self, name: str) -> None:
         fields = self.type.fields
         if fields is not None:
             for field, v in zip(fields, self.values):
-                v._set_name(builder, f"{name}.{field}")
+                v._set_name(f"{name}.{field}")
         else:
             for i, v in enumerate(self.values):
-                v._set_name(builder, f"{name}.{i}")
+                v._set_name(f"{name}.{i}")
 
-    def _flatten_ir(self, handles: List[ir.value]):
+    def _flatten_ir(self, handles: List[ir.Value]):
         for v in self.values:
             v._flatten_ir(handles)
 
@@ -1406,13 +1418,13 @@ class tensor_descriptor_base_type(base_type):
     def __init__(self, block_type: block_type):
         self.block_type = block_type
 
-    def _unflatten_ir(self, handles: List[ir.value], cursor: int) -> Tuple[tensor_descriptor_base, int]:
+    def _unflatten_ir(self, handles: List[ir.Value], cursor: int) -> Tuple[tensor_descriptor_base, int]:
         value = tensor_descriptor_base(handles[cursor], self.block_type)
         return value, cursor + 1
 
-    def _flatten_ir_types(self, builder: ir.builder, out: List[ir.type]) -> None:
+    def _flatten_ir_types(self, options, out: List[ir.Type]) -> None:
         is_signed = self.block_type.element_ty.is_int_signed()
-        out.append(builder.create_tensor_descriptor_type(self.block_type.to_ir(builder), is_signed))
+        out.append(_ir.descriptor_type(self.block_type.to_ir(options), is_signed))
 
     def __str__(self) -> str:
         # ex. "tensor_descriptor<float32[16, 32]>"
@@ -1442,10 +1454,10 @@ class tensor_descriptor_base(base_value):
         self.handle = handle  # IR handle
         self.type = tensor_descriptor_base_type(block_type)  # Tensor type (block_type)
 
-    def _set_name(self, builder: ir.builder, name: str) -> None:
-        self.handle.set_loc(builder.create_name_loc(name, self.handle.get_loc()))
+    def _set_name(self, name: str) -> None:
+        _ir.set_name(self.handle, name)
 
-    def _flatten_ir(self, handles: List[ir.value]) -> None:
+    def _flatten_ir(self, handles: List[ir.Value]) -> None:
         handles.append(self.handle)
 
     @property
@@ -1531,7 +1543,7 @@ class tensor_descriptor_type(tensor_descriptor_base_type):
         self.shape_type = shape_type
         self.strides_type = strides_type
 
-    def _unflatten_ir(self, handles: List[ir.value], cursor: int) -> Tuple[tensor_descriptor_base, int]:
+    def _unflatten_ir(self, handles: List[ir.Value], cursor: int) -> Tuple[tensor_descriptor_base, int]:
         handle = handles[cursor]
         cursor += 1
         shape, cursor = self.shape_type._unflatten_ir(handles, cursor)
@@ -1541,10 +1553,10 @@ class tensor_descriptor_type(tensor_descriptor_base_type):
         value = tensor_descriptor(handle, shape, strides, self.block_type)
         return value, cursor
 
-    def _flatten_ir_types(self, builder: ir.builder, out: List[ir.type]) -> None:
-        super()._flatten_ir_types(builder, out)
-        self.shape_type._flatten_ir_types(builder, out)
-        self.strides_type._flatten_ir_types(builder, out)
+    def _flatten_ir_types(self, options, out: List[ir.Type]) -> None:
+        super()._flatten_ir_types(options, out)
+        self.shape_type._flatten_ir_types(options, out)
+        self.strides_type._flatten_ir_types(options, out)
 
     def __eq__(self, other):
         return super().__eq__(other) and (self.shape_type == other.shape_type) and (self.strides_type
@@ -1568,12 +1580,12 @@ class tensor_descriptor(tensor_descriptor_base):
             strides_type=self.strides.type,
         )
 
-    def _set_name(self, builder: ir.builder, name: str) -> None:
-        super()._set_name(builder, name)
-        self.shape._set_name(builder, name + ".shape")
-        self.strides._set_name(builder, name + ".stride")
+    def _set_name(self, name: str) -> None:
+        super()._set_name(name)
+        self.shape._set_name(name + ".shape")
+        self.strides._set_name(name + ".stride")
 
-    def _flatten_ir(self, handles: List[ir.value]) -> None:
+    def _flatten_ir(self, handles: List[ir.Value]) -> None:
         super()._flatten_ir(handles)
         self.shape._flatten_ir(handles)
         self.strides._flatten_ir(handles)
@@ -1595,16 +1607,16 @@ class _aggregate_type(base_type):
     base_cls: type
     fields: List[Tuple[str, base_type]]
 
-    def _unflatten_ir(self, handles: List[ir.value], cursor: int) -> Tuple[ir.value, int]:
+    def _unflatten_ir(self, handles: List[ir.Value], cursor: int) -> Tuple[ir.Value, int]:
         instance = self.base_cls._get_instance()
         for name, ty in self.fields:
             value, cursor = ty._unflatten_ir(handles, cursor)
             setattr(instance, name, value)
         return instance, cursor
 
-    def _flatten_ir_types(self, builder: ir.builder, out: List[ir.type]) -> None:
+    def _flatten_ir_types(self, options, out: List[ir.Type]) -> None:
         for name, ty in self.fields:
-            ty._flatten_ir_types(builder, out)
+            ty._flatten_ir_types(options, out)
 
     def mangle(self) -> str:
         name = f"{self.base_cls.__module__}.{self.base_cls.__qualname__}"
@@ -1746,11 +1758,11 @@ def _aggregate(cls):
                                      f"use aggregate_replace() to construct a modified copy")
             super().__setattr__(name, value)
 
-        def _set_name(self, builder: ir.builder, name: str) -> None:
+        def _set_name(self, name: str) -> None:
             for key_name in all_annotations.keys():
-                getattr(self, key_name)._set_name(builder, f"{name}.{key_name}")
+                getattr(self, key_name)._set_name(f"{name}.{key_name}")
 
-        def _flatten_ir(self, handles: List[ir.value]) -> None:
+        def _flatten_ir(self, handles: List[ir.Value]) -> None:
             for name in all_annotations.keys():
                 getattr(self, name)._flatten_ir(handles)
 
@@ -2280,7 +2292,7 @@ def dot(input, other, acc=None, input_precision=None, allow_tf32=None, max_num_i
     """
     assert input_precision is None or allow_tf32 is None, "Only one of input_precision and allow_tf32 can be specified"
     if input_precision is None:
-        supports_tf32 = "tf32" in _semantic.builder.options.allowed_dot_input_precisions
+        supports_tf32 = "tf32" in _semantic.options.allowed_dot_input_precisions
         input_precision = knobs.language.fp32_default or ("tf32" if (supports_tf32 and
                                                                      (allow_tf32 or allow_tf32 is None)) else "ieee")
 
@@ -2401,8 +2413,11 @@ class _CachePolicy:
     def mangle(self) -> str:
         return f"CP_{self.cache_modifier}_{self.eviction_policy}_CP"
 
-    def _to_ir(self, builder):
-        return builder.get_cache_policy(self.cache_modifier, self.eviction_policy)
+    def _to_ir(self):
+        if self.cache_modifier == "none" and self.eviction_policy == "evict_normal":
+            return None
+        return ir.Attribute.parse(
+            f"#tt.cache_policy<cache_modifier = {self.cache_modifier}, eviction_policy = {self.eviction_policy}>")
 
 
 def _normalize_cache_policy(cache_policy, cache_modifier, eviction_policy):
@@ -2855,9 +2870,9 @@ def expect_zero(x, mask, _semantic=None):
     """
     x = _unwrap_if_constexpr(x)
     mask = _semantic.to_tensor(mask)
-    if is_enabled(_semantic.builder.options, "fpsan"):
+    if is_enabled(_semantic.options, "fpsan"):
         return _semantic.where(mask, 0, x)
-    if _semantic.builder.options.debug:
+    if _semantic.options.debug:
         cond = _semantic.or_(_semantic.equal(x, 0), _semantic.not_(mask))
         _semantic.device_assert(cond, "expect_zero expected x == 0 where mask is true", None)
     return x
@@ -3020,13 +3035,6 @@ def _add_reduction_docstr(name: str, return_indices_arg: str = None, tie_break_a
     return _decorator
 
 
-@contextmanager
-def _insertion_guard(builder):
-    ip = builder.get_insertion_point()
-    yield
-    builder.restore_insertion_point(ip)
-
-
 @_tensor_member_fn
 @builtin
 def reduce(input, axis, combine_fn, keep_dims=False, _semantic=None, _generator=None):
@@ -3047,18 +3055,16 @@ def reduce(input, axis, combine_fn, keep_dims=False, _semantic=None, _generator=
 
     def make_combine_region(reduce_op):
         param_types = [t.type.scalar for t in input] * 2
-        region = reduce_op.get_region(0)
-        builder = _semantic.builder
-        with _insertion_guard(builder):
-            to_ir = lambda T: T.to_ir(builder)
-            block = builder.create_block_with_parent(region, list(map(to_ir, param_types)))
-            args = [tensor(block.arg(i), ty) for i, ty in enumerate(param_types)]
+        region = reduce_op.regions[0]
+        block = region.blocks.append(*(ty.to_ir(_semantic.options) for ty in param_types))
+        with ir.InsertionPoint(block):
+            args = [tensor(block.arguments[i], ty) for i, ty in enumerate(param_types)]
             results = _generator.call_JitFunction(combine_fn, args, kwargs={})
             if isinstance(results, tensor):
                 handles = [results.handle]
             else:
                 handles = [r.handle for r in results]
-            builder.create_reduce_ret(*handles)
+            tt.reduce_return(handles)
 
     def expand_ndims(t, ndims):
         for _ in builtins.range(ndims):
@@ -3145,18 +3151,16 @@ def associative_scan(input, axis, combine_fn, reverse=False, _semantic=None, _ge
 
     def make_combine_region(scan_op):
         param_types = [t.type.scalar for t in input] * 2
-        region = scan_op.get_region(0)
-        builder = _semantic.builder
-        with _insertion_guard(builder):
-            to_ir = lambda T: T.to_ir(builder)
-            block = builder.create_block_with_parent(region, list(map(to_ir, param_types)))
-            args = [tensor(block.arg(i), ty) for i, ty in enumerate(param_types)]
+        region = scan_op.regions[0]
+        block = region.blocks.append(*(ty.to_ir(_semantic.options) for ty in param_types))
+        with ir.InsertionPoint(block):
+            args = [tensor(block.arguments[i], ty) for i, ty in enumerate(param_types)]
             results = _generator.call_JitFunction(combine_fn, args, kwargs={})
             if isinstance(results, tensor):
                 handles = [results.handle]
             else:
                 handles = [r.handle for r in results]
-            builder.create_scan_ret(*handles)
+            tt.scan_return(handles)
 
     axis = _unwrap_if_constexpr(axis)
     reverse = _unwrap_if_constexpr(reverse)
@@ -3243,17 +3247,15 @@ def map_elementwise(
     # Build the block for the nested region first to discover the return types
     assert pack >= 1, f"pack must be >= 1, got {pack}"
     in_scalar_tys = [t.type.scalar for t in args]
-    builder = _semantic.builder
-    block = builder.new_block()
+    scratch = ir.Module.create()
+    block = scratch.body
     scalar_args = []
-    original_loc = builder.get_loc()
     for i, ty in enumerate(in_scalar_tys):
         for j in builtins.range(pack):
-            block.add_argument_at(ty.to_ir(builder), original_loc)
-            scalar_args.append(tensor(block.arg(i * pack + j), ty))
+            block.add_argument(ty.to_ir(_semantic.options), ir.Location.current)
+            scalar_args.append(tensor(block.arguments[i * pack + j], ty))
 
-    with _insertion_guard(builder):
-        builder.set_insertion_point_to_start(block)
+    with ir.InsertionPoint(block):
         scalar_results = _generator.call_JitFunction(scalar_fn, scalar_args, kwargs={})
 
         is_single = isinstance(scalar_results, tensor)
@@ -3261,8 +3263,7 @@ def map_elementwise(
             scalar_results = scalar_results,
 
         handles = [r.handle for r in scalar_results]
-        builder.set_loc(original_loc)
-        builder.create_map_elementwise_ret(handles)
+        tt.map_elementwise_return(handles)
 
     fn_result_types = [x.type for x in scalar_results]
     scalar_result_types = fn_result_types
@@ -3272,10 +3273,9 @@ def map_elementwise(
             assert scalar_result_types == fn_result_types[offset::pack], "type mismatch in unpacked results"
 
     def make_elementwise_region(elementwise_op):
-        region = elementwise_op.get_region(0)
-        region.push_back(block)
+        region = elementwise_op.regions[0]
+        block.append_to(region)
 
-    builder.set_loc(original_loc)
     result = _semantic.map_elementwise(args, scalar_result_types, pack, make_elementwise_region)
     return result[0] if is_single else result
 
@@ -3609,12 +3609,12 @@ def inline_asm_elementwise(asm: str, constraints: str, args: Sequence, dtype: Un
         tensors = iter(tensor_args)
         dispatch_args = [next(tensors) if isinstance(arg, tensor) else arg for arg in dispatch_args]
     handles = [t.handle for t in dispatch_args]
-    builder = _semantic.builder
-    call = builder.create_inline_asm(asm, constraints, handles, [ty.to_ir(builder) for ty in res_tys], is_pure, pack)
+    result_types = [ty.to_ir(_semantic.options) for ty in res_tys]
+    call = _ir.defining_op(tt.elementwise_inline_asm(result_types, asm, constraints, is_pure, pack, handles))
 
     if not has_multiple_outputs:
-        return tensor(call.get_result(0), res_tys[0])
-    return tuple(tensor(call.get_result(i), ty) for i, ty in enumerate(res_tys))
+        return tensor(call.results[0], res_tys[0])
+    return tuple(tensor(call.results[i], ty) for i, ty in enumerate(res_tys))
 
 
 # -----------------------
@@ -3797,8 +3797,7 @@ def dispatch(func, lib_name: str, lib_path: str, args: list, arg_type_symbol_dic
                          f"Expect one of {arg_type_symbol_dict.keys()}, got {arg_types}")
     else:
         symbol = arg_type_symbol_dict[arg_types][0]
-        builder = _semantic.builder
-        return tensor(func(lib_name, lib_path, symbol, arg_list, ret_type.to_ir(builder), is_pure), ret_type)
+        return tensor(func(ret_type.to_ir(_semantic.options), arg_list, lib_name, lib_path, symbol, is_pure), ret_type)
 
 
 @builtin
@@ -3840,7 +3839,7 @@ def extern_elementwise(lib_name: str, lib_path: str, args: list, arg_type_symbol
                                                                          arithmetic_check=arithmetic_check)
         if not all_scalar:
             ret_type = broadcast_arg.type.with_element_ty(ret_type)
-    func = _semantic.builder.create_extern_elementwise
+    func = _semantic.tt.extern_elementwise
     return dispatch(func, lib_name, lib_path, dispatch_args, arg_type_symbol_dict, ret_type, is_pure, _semantic)
 
 
@@ -3849,7 +3848,6 @@ def binary_op_type_legalization(lhs, rhs, semantic):
         Convert both operands to a single common type
         :param lhs: the left operand
         :param rhs: the right operand
-        :param builder: the builder
     '''
     return semantic.binary_op_type_checking_impl(lhs, rhs)
 

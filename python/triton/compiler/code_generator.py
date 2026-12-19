@@ -1,3 +1,4 @@
+from __future__ import annotations
 import ast
 import builtins
 import contextlib
@@ -12,7 +13,12 @@ from types import ModuleType
 from typing import Any, Callable, Dict, Optional, Tuple, Type, Union, Iterable, List
 
 from .. import knobs, language
-from .._C.libtriton import ir, gluon_ir
+from .._C.libtriton import getenv_bool
+from .._C.mlir import ir
+from .._C.mlir.dialects import arith, cf, scf, tt_ops as tt
+from .._C.mlir.dialects.ub import poison
+from ..backends.compiler import source_diagnostics
+from ..language._ir import defining_op, int_cast, i32_attr, set_name
 from ..language import constexpr, str_to_ty, tensor, tuple as tl_tuple
 from ..language.core import _unwrap_if_constexpr, base_value, base_type
 # ideally we wouldn't need any runtime component
@@ -115,7 +121,7 @@ def flatten_values_to_ir(values: Iterable[base_value]):
     return handles
 
 
-def unflatten_ir_values(handles: List[ir.value], types: List[base_type]):
+def unflatten_ir_values(handles: List[ir.Value], types: List[base_type]):
     cursor = 0
     for ty in types:
         value, cursor = ty._unflatten_ir(handles, cursor)
@@ -137,12 +143,9 @@ class enter_sub_region:
         self.prev_defs = dict(self.generator.local_defs)
         self.prev_pending_annotations = dict(self.generator.pending_annotations)
         self.generator.local_defs = {}
-        self.insert_block = self.generator.builder.get_insertion_block()
-        self.insert_point = self.generator.builder.get_insertion_point()
-        return self.liveins, self.insert_block
+        return self.liveins
 
     def __exit__(self, *args, **kwargs):
-        self.generator.builder.restore_insertion_point(self.insert_point)
         self.generator.lscope = self.liveins
         self.generator.local_defs = self.prev_defs
         self.generator.pending_annotations = self.prev_pending_annotations
@@ -243,22 +246,22 @@ class ASTFunction:
         self.arg_types = arg_types
         self.attrs = attrs
 
-    def flatten_ir_types(self, builder: ir.builder, types: List[base_type]) -> List[ir.type]:
+    def flatten_ir_types(self, options, types: List[base_type]) -> List[ir.Type]:
         ir_types = []
         for ty in types:
             if ty is None:
                 continue
-            ty._flatten_ir_types(builder, ir_types)
+            ty._flatten_ir_types(options, ir_types)
         return ir_types
 
-    def return_types_ir(self, builder: ir.builder) -> List[ir.type]:
-        return self.flatten_ir_types(builder, self.ret_types)
+    def return_types_ir(self, options) -> List[ir.Type]:
+        return self.flatten_ir_types(options, self.ret_types)
 
-    def serialize(self, builder: ir.builder):
+    def serialize(self, options):
         # > build mlir function type
-        arg_types_ir = self.flatten_ir_types(builder, self.arg_types)
-        ret_types_ir = self.return_types_ir(builder)
-        return builder.get_function_ty(arg_types_ir, ret_types_ir)
+        arg_types_ir = self.flatten_ir_types(options, self.arg_types)
+        ret_types_ir = self.return_types_ir(options)
+        return ir.FunctionType.get(arg_types_ir, ret_types_ir)
 
     def deserialize(self, fn):
         # create "template"
@@ -268,7 +271,8 @@ class ASTFunction:
             return language.constexpr(None)
 
         vals = make_template(self.arg_types)
-        handles = [fn.args(i) for i in range(fn.get_num_args())]
+        handles = list(fn.regions[0].blocks[0].arguments)
+        attrs = [{} for _ in handles]
         cursor = 0
 
         def build_value(path, ty):
@@ -276,12 +280,14 @@ class ASTFunction:
             # > set attributes
             attr_specs = self.attrs.get(path, [])
             for attr_name, attr_val in attr_specs:
-                fn.set_arg_attr(cursor, attr_name, attr_val)
+                attrs[cursor][attr_name] = i32_attr(attr_val)
             # > build frontend value
             val, cursor = ty._unflatten_ir(handles, cursor)
             set_iterable_path(vals, path, val)
 
         apply_with_path(self.arg_types, build_value)
+        if any(attrs):
+            fn.arg_attrs = ir.ArrayAttr.get([ir.DictAttr.get(a) for a in attrs])
         return vals
 
 
@@ -298,43 +304,39 @@ class CodeGenerator(ast.NodeVisitor):
                  noinline=False, caller_context=None, file_name: Optional[str] = None, begin_line=0, begin_col=1):
         self.context = context
         self.is_gluon = is_gluon
+        self.line_info = not getenv_bool("TRITON_DISABLE_LINE_INFO", False)
+        self.function_loc = ir.Location.file(file_name, begin_line,
+                                             begin_col) if self.line_info else ir.Location.unknown()
+        self.module = ir.Module.create(self.function_loc) if module is None else module
+        self.options = options
+        self.codegen_fns = codegen_fns
+        self.module_map = module_map or {}
         if is_gluon:
-            from triton.experimental.gluon.language._semantic import GluonSemantic
-            self.builder = gluon_ir.GluonOpBuilder(context, options.arch)
-            self.semantic = GluonSemantic(self.builder)
+            from triton.experimental.gluon.language._semantic import GluonSemantic as Semantic
         else:
-            from triton.language.semantic import TritonSemantic
-            self.builder = ir.builder(context)
-            self.semantic = TritonSemantic(self.builder)
+            from triton.language.semantic import TritonSemantic as Semantic
+        self.semantic = Semantic(options=options, codegen_fns=codegen_fns, module=self.module)
 
         self.name_loc_as_prefix = None
         self.file_name = file_name
         # node.lineno starts from 1, so we need to subtract 1
         self.begin_line = begin_line - 1
         self.begin_col = begin_col
-        self.builder.set_loc(file_name, begin_line, begin_col)
-        self.builder.options = options
-        # dict of functions provided by the backend. Below are the list of possible functions:
-        # Convert custom types not natively supported on HW.
-        # convert_custom_types(input_tensor, dtype, fp_downcast_rounding=None, _builder=None)
-        self.builder.codegen_fns = codegen_fns
-        self.builder.module_map = {} if module_map is None else module_map
-        self.module = self.builder.create_module() if module is None else module
         self.function_ret_types = {} if function_types is None else function_types
         self.prototype = prototype
 
         self.return_vals: List[base_value | None] = []
-        self.return_ips: List[Tuple[ir.InsertPoint, ir.Loc]] = []
+        self.return_ips: List[Tuple[ir.InsertionPoint, ir.Location]] = []
 
         self.gscope = {}
         for k, v in gscope.items():
             if isinstance(v, ModuleType):
-                self.gscope[k] = module_map.get(v.__name__, v)
+                self.gscope[k] = self.module_map.get(v.__name__, v)
                 continue
 
             module_name = getattr(v, "__module__", "")
-            if module_name in module_map:
-                self.gscope[k] = getattr(module_map[module_name], v.__name__)
+            if module_name in self.module_map:
+                self.gscope[k] = getattr(self.module_map[module_name], v.__name__)
             else:
                 self.gscope[k] = v
 
@@ -440,15 +442,22 @@ class CodeGenerator(ast.NodeVisitor):
 
     @contextlib.contextmanager
     def _name_loc_prefix(self, prefix):
+        previous = self.name_loc_as_prefix
         self.name_loc_as_prefix = prefix
-        yield
-        self.name_loc_as_prefix = None
+        try:
+            if self.line_info:
+                with ir.Location.name(prefix, ir.Location.current):
+                    yield
+            else:
+                yield
+        finally:
+            self.name_loc_as_prefix = previous
 
     def _maybe_set_loc_to_name(self, val, name):
-        if isinstance(val, (ir.value, ir.block_argument)):
-            val.set_loc(self.builder.create_name_loc(name, val.get_loc()))
+        if isinstance(val, ir.Value):
+            set_name(val, name)
         elif _is_triton_value(val):
-            val._set_name(self.builder, name)
+            val._set_name(name)
 
     def set_value(self, name: str, value: Union[base_value, constexpr]) -> None:
         ''' This function:
@@ -458,18 +467,6 @@ class CodeGenerator(ast.NodeVisitor):
         '''
         self.lscope[name] = value
         self.local_defs[name] = value
-
-    def _get_insertion_point_and_loc(self):
-        # XXX: this is a hack to get the location of the insertion point.
-        # The insertion point's location could be invalid sometimes,
-        # so we need to explicitly set the location
-        loc = self.builder.get_loc()
-        ip = self.builder.get_insertion_point()
-        return ip, loc
-
-    def _set_insertion_point_and_loc(self, ip, loc):
-        self.builder.restore_insertion_point(ip)
-        self.builder.set_loc(loc)
 
     @contextlib.contextmanager
     def _discovering_loop_carries(self):
@@ -484,14 +481,12 @@ class CodeGenerator(ast.NodeVisitor):
 
     def _find_carries(self, node, liveins, ignore: set[str] = set()):
         # create loop body block
-        block = self.builder.create_block()
-        self.builder.set_insertion_point_to_start(block)
-        # dry visit loop body
+        scratch = ir.Module.create()
         self.scf_stack.append(node)
-        with self._discovering_loop_carries():
+        with self._discovering_loop_carries(), ir.InsertionPoint(scratch.body):
             self.visit_compound_statement(node.body)
         self.scf_stack.pop()
-        block.erase()
+        del scratch
 
         # If a variable (name) has changed value within the loop, then it's
         # a loop-carried variable. (The new and old value must be of the
@@ -526,19 +521,26 @@ class CodeGenerator(ast.NodeVisitor):
     #
     # AST visitor
     #
-    def visit_compound_statement(self, stmts):
-        # Ensure that stmts is iterable
+    def visit_compound_statement(self, stmts) -> ir.Block:
+        # Only a return or a CFG branch changes the block for subsequent statements.
         if not _is_list_like(stmts):
             stmts = [stmts]
+        block = None
         for stmt in stmts:
-            self.visit(stmt)
-            # Stop parsing as soon as we hit a `return` statement; everything
-            # after this is dead code.
+            if block is None:
+                continuation = self.visit(stmt)
+            else:
+                with ir.InsertionPoint(block):
+                    continuation = self.visit(stmt)
+            if isinstance(continuation, ir.Block):
+                block = continuation
             if isinstance(stmt, ast.Return):
                 break
+        return block if block is not None else ir.InsertionPoint.current.block
 
     def visit_Module(self, node):
-        ast.NodeVisitor.generic_visit(self, node)
+        with self.function_loc:
+            ast.NodeVisitor.generic_visit(self, node)
 
     def visit_List(self, node):
         ctx = self.visit(node.ctx)
@@ -571,12 +573,11 @@ class CodeGenerator(ast.NodeVisitor):
         if ret_value is None:
             ret_value = language.constexpr(None)
         self.return_vals.append(ret_value)
-        self.return_ips.append(self._get_insertion_point_and_loc())
+        self.return_ips.append((ir.InsertionPoint.current, ir.Location.current))
 
         # A return op must always terminate the basic block, so we create a dead
         # basic block in case there are any ops after the return.
-        post_ret_block = self.builder.create_block()
-        self.builder.set_insertion_point_to_end(post_ret_block)
+        return self.fn.regions[0].blocks.append()
 
     def decide_return_type(self):
         assert len(self.return_vals) == len(self.return_ips)
@@ -630,25 +631,20 @@ class CodeGenerator(ast.NodeVisitor):
 
     def handle_returns(self):
         return_type = self.decide_return_type()
-        ip, loc = self._get_insertion_point_and_loc()
-
         assert len(self.return_vals) == len(self.return_ips)
-        for ret, ret_ip in zip(self.return_vals, self.return_ips):
-            self._set_insertion_point_and_loc(*ret_ip)
-            assert not self.builder.get_insertion_block().has_terminator()
-            ret = self.cast_to(ret, return_type)
-            ret_handles = flatten_values_to_ir([ret])
-            self.builder.ret(ret_handles)
+        for ret, (ip, loc) in zip(self.return_vals, self.return_ips):
+            with loc, ip:
+                ret = self.cast_to(ret, return_type)
+                tt.return_(flatten_values_to_ir([ret]))
 
-        self._set_insertion_point_and_loc(ip, loc)
         self.ret_type = return_type
-        assert not self.builder.get_insertion_block().has_terminator()
+
         if isinstance(self.ret_type, language.tuple_type):
             self.prototype.ret_types = list(self.ret_type.types)
         else:
             self.prototype.ret_types = [self.ret_type]
-        self.fn.reset_type(self.prototype.serialize(self.builder))
-        self.builder.ret([self.builder.create_poison(ty) for ty in self.prototype.return_types_ir(self.builder)])
+        self.fn.function_type = ir.TypeAttr.get(self.prototype.serialize(self.options))
+        tt.return_([poison(ty) for ty in self.prototype.return_types_ir(self.options)])
 
     def visit_FunctionDef(self, node):
         if self.fn:
@@ -675,27 +671,22 @@ class CodeGenerator(ast.NodeVisitor):
 
         # initialize function
         visibility = "public" if self.is_kernel else "private"
-        fn_ty = self.prototype.serialize(self.builder)
-        self.fn = self.builder.get_or_insert_function(self.module, self.function_name, fn_ty, visibility, self.noinline)
-        self.module.push_back(self.fn)
-        entry = self.fn.add_entry_block()
+        fn_ty = self.prototype.serialize(self.options)
+        self.fn = tt.func(self.function_name, ir.TypeAttr.get(fn_ty), sym_visibility=visibility,
+                          ip=ir.InsertionPoint(self.module.body))
+        self.fn.attributes["noinline"] = ir.BoolAttr.get(bool(self.noinline))
+        entry = self.fn.regions[0].blocks.append(*fn_ty.inputs)
         arg_values = self.prototype.deserialize(self.fn)
         if self.caller_context is not None:
-            self.caller_context.initialize_callee(self.fn, self.builder)
+            self.caller_context.initialize_callee(self.fn)
         # bind arguments to symbols
         for arg_name, arg_value in zip(arg_names, arg_values):
             self._maybe_set_loc_to_name(arg_value, arg_name)
             self.set_value(arg_name, arg_value)
-        insert_pt = self.builder.get_insertion_block()
-        self.builder.set_insertion_point_to_start(entry)
-        # visit function body
-        self.visit_compound_statement(node.body)
-
-        # finalize function
-        self.handle_returns()
-
-        if insert_pt:
-            self.builder.set_insertion_point_to_end(insert_pt)
+        with ir.InsertionPoint(entry):
+            exit_block = self.visit_compound_statement(node.body)
+        with ir.InsertionPoint(exit_block):
+            self.handle_returns()
 
     def visit_arguments(self, node):
         arg_names = []
@@ -784,7 +775,7 @@ class CodeGenerator(ast.NodeVisitor):
             annotation = self.pending_annotations.pop(target.id, None)
             if annotation == constexpr:
                 return normalize_value(value)
-        return _sanitize_value(value) if sanitize_leaf else value
+        return _sanitize_value(value) if sanitize_leaf and not self.visiting_arg_default_value else value
 
     def visit_Assign(self, node):
         targets = [node.target] if isinstance(node, ast.AnnAssign) else node.targets
@@ -911,22 +902,20 @@ class CodeGenerator(ast.NodeVisitor):
     def visit_then_else_blocks(self, node, liveins, then_block, else_block):
         pending_annotations = self.pending_annotations.copy()
         # then block
-        self.builder.set_insertion_point_to_start(then_block)
-        self.visit_compound_statement(node.body)
-        then_block = self.builder.get_insertion_block()
+        with ir.InsertionPoint(then_block):
+            then_block = self.visit_compound_statement(node.body)
         then_defs = self.local_defs.copy()
         then_vals = self.lscope.copy()
         # else block
         else_defs = {}
         else_vals = liveins.copy()
         if node.orelse:
-            self.builder.set_insertion_point_to_start(else_block)
             self.lscope = liveins.copy()
             self.local_defs = {}
             self.pending_annotations = pending_annotations.copy()
-            self.visit_compound_statement(node.orelse)
+            with ir.InsertionPoint(else_block):
+                else_block = self.visit_compound_statement(node.orelse)
             else_defs = self.local_defs.copy()
-            else_block = self.builder.get_insertion_block()
             else_vals = self.lscope.copy()
 
         # update block arguments
@@ -968,74 +957,58 @@ class CodeGenerator(ast.NodeVisitor):
         return then_defs, else_defs, then_block, else_block, names
 
     def visit_if_top_level(self, cond, node):
-        with enter_sub_region(self) as sr:
-            liveins, ip_block = sr
-            then_block = self.builder.create_block()
-            else_block = self.builder.create_block()
+        with enter_sub_region(self) as liveins:
+            then_block = self.fn.regions[0].blocks.append()
+            else_block = self.fn.regions[0].blocks.append()
             # create branch
-            self.builder.set_insertion_point_to_end(ip_block)
-            self.builder.create_cond_branch(cond.handle, then_block, else_block)
+            cf.cond_br(cond.handle, [], [], then_block, else_block)
             # visit then and else blocks
             then_defs, else_defs, then_block, else_block, names = \
                 self.visit_then_else_blocks(node, liveins, then_block, else_block)
             # create basic-block after conditional
-            endif_block = self.builder.create_block()
-            # then terminator
-            self.builder.set_insertion_point_to_end(then_block)
-            assert not then_block.has_terminator(), f"{then_block}"
+            endif_block = self.fn.regions[0].blocks.append()
             then_handles = flatten_values_to_ir(then_defs[name] for name in names)
-            self.builder.create_branch(endif_block, then_handles)
-            # else terminator
-            self.builder.set_insertion_point_to_end(else_block)
-            assert not else_block.has_terminator(), f"{else_block}"
             else_handles = flatten_values_to_ir(else_defs[name] for name in names)
-            self.builder.create_branch(endif_block, else_handles)
+            cf.br(then_handles, endif_block, ip=ir.InsertionPoint(then_block))
+            cf.br(else_handles, endif_block, ip=ir.InsertionPoint(else_block))
             assert len(then_handles) == len(else_handles)
             for then_h, else_h in zip(then_handles, else_handles):
-                ty = then_h.get_type()
-                assert ty == else_h.get_type()
-                endif_block.add_argument(ty)
+                ty = then_h.type
+                assert ty == else_h.type
+                endif_block.add_argument(ty, ir.Location.current)
 
-        # change block
-        self.builder.set_insertion_point_to_start(endif_block)
         # update value
-        res_handles = [endif_block.arg(i) for i in range(len(then_handles))]
+        res_handles = [endif_block.arguments[i] for i in range(len(then_handles))]
         types = [then_defs[name].type for name in names]
         new_values = unflatten_ir_values(res_handles, types)
         for name, new_value in zip(names, new_values):
             self.set_value(name, new_value)
+        return endif_block
 
-    # TODO: refactor
     def visit_if_scf(self, cond, node):
-        with enter_sub_region(self) as sr:
-            liveins, _ = sr
-            ip, last_loc = self._get_insertion_point_and_loc()
-            then_block = self.builder.create_block()
-            else_block = self.builder.create_block() if node.orelse else None
+        with enter_sub_region(self) as liveins:
+            then_block = self.fn.regions[0].blocks.append()
+            else_block = self.fn.regions[0].blocks.append() if node.orelse else None
             then_defs, else_defs, then_block, else_block, names = \
                 self.visit_then_else_blocks(node, liveins, then_block, else_block)
             # create if op
             then_handles = flatten_values_to_ir(then_defs[name] for name in names)
             for name, val in zip(names, then_handles):
                 self._maybe_set_loc_to_name(val, name)
-            self._set_insertion_point_and_loc(ip, last_loc)
-            if_op = self.builder.create_if_op([h.get_type() for h in then_handles], cond.handle, True)
-            then_block.merge_block_before(if_op.get_then_block())
-            self.builder.set_insertion_point_to_end(if_op.get_then_block())
-            if len(names) > 0:
-                self.builder.create_yield_op(then_handles)
+            if_op = defining_op(scf.if_([h.type for h in then_handles], cond.handle))
+            then_block.append_to(if_op.regions[0])
+            scf.yield_(then_handles, ip=ir.InsertionPoint(then_block))
             if not node.orelse:
-                else_block = if_op.get_else_block()
+                else_block = if_op.regions[1].blocks.append()
             else:
-                else_block.merge_block_before(if_op.get_else_block())
-            self.builder.set_insertion_point_to_end(if_op.get_else_block())
+                else_block.append_to(if_op.regions[1])
             if len(names) > 0:
                 else_handles = flatten_values_to_ir(else_defs[name] for name in names)
                 for name, val in zip(names, else_handles):
                     self._maybe_set_loc_to_name(val, name)
-                self.builder.create_yield_op(else_handles)
+            scf.yield_(else_handles if names else [], ip=ir.InsertionPoint(else_block))
         # update values
-        res_handles = [if_op.get_result(i) for i in range(len(then_handles))]
+        res_handles = list(if_op.results)
         types = [then_defs[name].type for name in names]
         new_values = unflatten_ir_values(res_handles, types)
         for name, new_value in zip(names, new_values):
@@ -1057,7 +1030,7 @@ class CodeGenerator(ast.NodeVisitor):
                 if self.scf_stack:
                     raise self._unsupported(
                         node, "Cannot have `return` statements inside `while` or `for` statements in triton.")
-                self.visit_if_top_level(cond, node)
+                return self.visit_if_top_level(cond, node)
             else:
                 self.visit_if_scf(cond, node)
         else:
@@ -1070,7 +1043,7 @@ class CodeGenerator(ast.NodeVisitor):
                         type(cond).__name__))
 
             active_block = node.body if cond else node.orelse
-            self.visit_compound_statement(active_block)
+            return self.visit_compound_statement(active_block)
 
     def visit_IfExp(self, node):
         cond = self.visit(node.test)
@@ -1078,39 +1051,24 @@ class CodeGenerator(ast.NodeVisitor):
             cond = cond.to(language.int1, _semantic=self.semantic)
             # TODO: Deal w/ more complicated return types (e.g tuple)
             with enter_sub_region(self):
-                ip, last_loc = self._get_insertion_point_and_loc()
-
-                then_block = self.builder.create_block()
-                self.builder.set_insertion_point_to_start(then_block)
-                then_val = self.semantic.to_tensor(self.visit(node.body))
-                then_block = self.builder.get_insertion_block()
-
-                else_block = self.builder.create_block()
-                self.builder.set_insertion_point_to_start(else_block)
-                # do not need to reset lscope since
-                # ternary expressions cannot define new variables
-                else_val = self.semantic.to_tensor(self.visit(node.orelse))
-                else_block = self.builder.get_insertion_block()
-
-                self._set_insertion_point_and_loc(ip, last_loc)
+                then_block = self.fn.regions[0].blocks.append()
+                with ir.InsertionPoint(then_block):
+                    then_val = self.semantic.to_tensor(self.visit(node.body))
+                else_block = self.fn.regions[0].blocks.append()
+                with ir.InsertionPoint(else_block):
+                    else_val = self.semantic.to_tensor(self.visit(node.orelse))
 
                 assert then_val.type == else_val.type, \
                     f'Ternary expression with dynamic condition has inconsistent types {then_val.type} and {else_val.type}'
                 ret_type = then_val.type
 
-                ret_type_ir = [ret_type.to_ir(self.builder)] if ret_type != language.void else []
-                if_op = self.builder.create_if_op(ret_type_ir, cond.handle, True)
-                then_block.merge_block_before(if_op.get_then_block())
-                if ret_type_ir:
-                    self.builder.set_insertion_point_to_end(if_op.get_then_block())
-                    self.builder.create_yield_op([then_val.handle])
-
-                self.builder.set_insertion_point_to_end(if_op.get_then_block())
-                else_block.merge_block_before(if_op.get_else_block())
-                if ret_type_ir:
-                    self.builder.set_insertion_point_to_end(if_op.get_else_block())
-                    self.builder.create_yield_op([else_val.handle])
-                return language.core.tensor(if_op.get_result(0), ret_type) if ret_type_ir else None
+                ret_type_ir = [ret_type.to_ir(self.options)] if ret_type != language.void else []
+                if_op = defining_op(scf.if_(ret_type_ir, cond.handle))
+                then_block.append_to(if_op.regions[0])
+                scf.yield_([then_val.handle] if ret_type_ir else [], ip=ir.InsertionPoint(then_block))
+                else_block.append_to(if_op.regions[1])
+                scf.yield_([else_val.handle] if ret_type_ir else [], ip=ir.InsertionPoint(else_block))
+                return language.core.tensor(if_op.results[0], ret_type) if ret_type_ir else None
         else:
             cond = _unwrap_if_constexpr(cond)
 
@@ -1127,7 +1085,6 @@ class CodeGenerator(ast.NodeVisitor):
 
     def visit_With(self, node):
         # Lower `with` statements by constructing context managers and calling their enter/exit hooks
-        # Instantiate each context manager with builder injection
         cm_list = []
         for item in node.items:
             call = item.context_expr
@@ -1202,62 +1159,57 @@ class CodeGenerator(ast.NodeVisitor):
             f'Please make sure that the type stays consistent.'
 
     def visit_While(self, node):
-        with enter_sub_region(self) as sr:
-            liveins, insert_block = sr
-            ip, last_loc = self._get_insertion_point_and_loc()
-
+        with enter_sub_region(self) as liveins:
             names, init_handles, init_fe_tys = self._find_carries(node, liveins)
 
-            init_tys = [h.get_type() for h in init_handles]
-            self._set_insertion_point_and_loc(ip, last_loc)
-            while_op = self.builder.create_while_op(init_tys, init_handles)
+            init_tys = [h.type for h in init_handles]
+            while_op = defining_op(scf.while_(init_tys, init_handles))
             # merge the condition region
-            before_block = self.builder.create_block_with_parent(while_op.get_before(), init_tys)
-            self.builder.set_insertion_point_to_start(before_block)
-            block_args = [before_block.arg(i) for i in range(len(init_handles))]
-            for arg, init in zip(block_args, init_handles):
-                arg.set_loc(init.get_loc())
-            condition_args = unflatten_ir_values(block_args, init_fe_tys)
-            for name, val in zip(names, condition_args):
-                self.lscope[name] = val
-                self.local_defs[name] = val
-                self._maybe_set_loc_to_name(val, name)
-            cond = self.visit(node.test)
-            if isinstance(cond, language.condition):
-                if cond.disable_licm:
-                    while_op.set_attr("llvm.loop_annotation", self.builder.get_disable_loop_licm_attr())
-                cond = cond.condition
-            if _is_triton_tensor(cond):
-                cond = cond.to(language.int1, _semantic=self.semantic)
-            self.builder.set_insertion_point_to_end(before_block)
-            # create ConditionOp: e.g., scf.condition(%cond) %arg0, %arg1, ...
-            self.builder.create_condition_op(cond.handle, block_args)
+            before_block = while_op.regions[0].blocks.append(*init_tys)
+            with ir.InsertionPoint(before_block):
+                block_args = [before_block.arguments[i] for i in range(len(init_handles))]
+                for arg, init in zip(block_args, init_handles):
+                    arg.set_location(init.location)
+                condition_args = unflatten_ir_values(block_args, init_fe_tys)
+                for name, val in zip(names, condition_args):
+                    self.lscope[name] = val
+                    self.local_defs[name] = val
+                    self._maybe_set_loc_to_name(val, name)
+                cond = self.visit(node.test)
+                if isinstance(cond, language.condition):
+                    if cond.disable_licm:
+                        while_op.attributes["llvm.loop_annotation"] = ir.Attribute.parse(
+                            "#llvm.loop_annotation<licm = <disable = true, versioningDisable = true>>")
+                    cond = cond.condition
+                if _is_triton_tensor(cond):
+                    cond = cond.to(language.int1, _semantic=self.semantic)
+                scf.condition(cond.handle, block_args)
             # merge the loop body
-            after_block = self.builder.create_block_with_parent(while_op.get_after(), init_tys)
+            after_block = while_op.regions[1].blocks.append(*init_tys)
 
             # generate loop body
-            self.builder.set_insertion_point_to_start(after_block)
-            body_handles = [after_block.arg(i) for i in range(len(init_handles))]
-            for arg, init in zip(body_handles, init_handles):
-                arg.set_loc(init.get_loc())
-            body_args = unflatten_ir_values(body_handles, init_fe_tys)
-            for name, val in zip(names, body_args):
-                self.lscope[name] = val
-                self.local_defs[name] = val
-                self._maybe_set_loc_to_name(val, name)
-            self.scf_stack.append(node)
-            # An enclosing carry-discovery pass discards this loop. Its result
-            # types and identities suffice; yield the body arguments instead
-            # of recursively generating the body a second time.
-            if not self._loop_carry_discovery_depth:
-                self.visit_compound_statement(node.body)
-            self.scf_stack.pop()
+            with ir.InsertionPoint(after_block):
+                body_handles = [after_block.arguments[i] for i in range(len(init_handles))]
+                for arg, init in zip(body_handles, init_handles):
+                    arg.set_location(init.location)
+                body_args = unflatten_ir_values(body_handles, init_fe_tys)
+                for name, val in zip(names, body_args):
+                    self.lscope[name] = val
+                    self.local_defs[name] = val
+                    self._maybe_set_loc_to_name(val, name)
+                self.scf_stack.append(node)
+                # An enclosing carry-discovery pass discards this loop. Its result
+                # types and identities suffice; yield the body arguments instead
+                # of recursively generating the body a second time.
+                if not self._loop_carry_discovery_depth:
+                    self.visit_compound_statement(node.body)
+                self.scf_stack.pop()
 
-            yield_handles = flatten_values_to_ir(self.lscope[name] for name in names)
-            self.builder.create_yield_op(yield_handles)
+                yield_handles = flatten_values_to_ir(self.lscope[name] for name in names)
+                scf.yield_(yield_handles)
 
         # WhileOp defines new values, update the symbol table (lscope, local_defs)
-        result_handles = [while_op.get_result(i) for i in range(len(init_handles))]
+        result_handles = list(while_op.results)
         result_vals = unflatten_ir_values(result_handles, init_fe_tys)
         for name, new_def in zip(names, result_vals):
             self.lscope[name] = new_def
@@ -1292,12 +1244,14 @@ class CodeGenerator(ast.NodeVisitor):
         if IteratorClass == language.static_range:
             iterator = IteratorClass(*iter_args, **iter_kwargs)
             static_range = range(iterator.start.value, iterator.end.value, iterator.step.value)
+            block = ir.InsertionPoint.current.block
             for i in static_range:
                 self.lscope[node.target.id] = constexpr(i)
-                self.visit_compound_statement(node.body)
+                with ir.InsertionPoint(block):
+                    block = self.visit_compound_statement(node.body)
                 for stmt in node.orelse:
                     ast.NodeVisitor.generic_visit(self, stmt)
-            return
+            return block
         num_stages = None
         loop_unroll_factor = None
         disallow_acc_multi_buffer = False
@@ -1348,75 +1302,71 @@ class CodeGenerator(ast.NodeVisitor):
             raise TypeError(f"For step must be a scalar, got {step.type}")
         iv_type = self.semantic.integer_promote_impl(lb.dtype, ub.dtype)
         iv_type = self.semantic.integer_promote_impl(iv_type, step.dtype)
-        iv_ir_type = iv_type.to_ir(self.builder)
+        iv_ir_type = iv_type.to_ir(self.options)
         iv_is_signed = iv_type.int_signedness == language.core.dtype.SIGNEDNESS.SIGNED
         # lb/ub/step might be constexpr, we need to cast them to tensor
         lb = lb.handle
         ub = ub.handle
         step = step.handle
-        # ForOp can only accept IndexType as lb/ub/step. Cast integer to Index
-        lb = self.builder.create_int_cast(lb, iv_ir_type, iv_is_signed)
-        ub = self.builder.create_int_cast(ub, iv_ir_type, iv_is_signed)
-        step = self.builder.create_int_cast(step, iv_ir_type, iv_is_signed)
+        # Use the promoted integer type for all three loop operands.
+        lb = int_cast(lb, iv_ir_type, iv_is_signed)
+        ub = int_cast(ub, iv_ir_type, iv_is_signed)
+        step = int_cast(step, iv_ir_type, iv_is_signed)
         # Create placeholder for the loop induction variable
-        iv_placeholder = self.builder.create_poison(iv_ir_type)
+        iv_placeholder = poison(iv_ir_type)
         self.set_value(node.target.id, language.core.tensor(iv_placeholder, iv_type))
 
-        with enter_sub_region(self) as sr:
-            liveins, insert_block = sr
-            ip, last_loc = self._get_insertion_point_and_loc()
-
+        with enter_sub_region(self) as liveins:
             names, init_handles, init_tys = self._find_carries(node, liveins, ignore={node.target.id})
 
-            # create ForOp
-            self._set_insertion_point_and_loc(ip, last_loc)
-            for_op = self.builder.create_for_op(lb, ub, step, init_handles)
+            # scf.for_ manages its own insertion point. The AST visitor switches
+            # between the body and its start to resolve the induction variable.
+            for_op = scf.ForOp(lb, ub, step, init_handles)
             if _unwrap_if_constexpr(num_stages) is not None:
-                for_op.set_attr("tt.num_stages", self.builder.get_int32_attr(num_stages))
+                for_op.attributes["tt.num_stages"] = i32_attr(num_stages)
             if _unwrap_if_constexpr(loop_unroll_factor) is not None:
-                for_op.set_attr("tt.loop_unroll_factor", self.builder.get_int32_attr(loop_unroll_factor))
+                for_op.attributes["tt.loop_unroll_factor"] = i32_attr(loop_unroll_factor)
             if disallow_acc_multi_buffer:
-                for_op.set_attr("tt.disallow_acc_multi_buffer", self.builder.get_unit_attr())
+                for_op.attributes["tt.disallow_acc_multi_buffer"] = ir.UnitAttr.get()
             if flatten:
-                for_op.set_attr("tt.flatten", self.builder.get_unit_attr())
+                for_op.attributes["tt.flatten"] = ir.UnitAttr.get()
             if warp_specialize:
-                for_op.set_attr("tt.warp_specialize", self.builder.get_unit_attr())
+                for_op.attributes["tt.warp_specialize"] = ir.UnitAttr.get()
             if disable_licm:
-                for_op.set_attr("llvm.loop_annotation", self.builder.get_disable_loop_licm_attr())
+                for_op.attributes["llvm.loop_annotation"] = ir.Attribute.parse(
+                    "#llvm.loop_annotation<licm = <disable = true, versioningDisable = true>>")
 
             self.scf_stack.append(node)
-            for_op_body = for_op.get_body(0)
-            self.builder.set_insertion_point_to_start(for_op_body)
-            block_handles = [for_op_body.arg(i + 1) for i in range(len(init_handles))]
-            block_args = unflatten_ir_values(block_handles, init_tys)
-            for name, val in zip(names, block_args):
-                self._maybe_set_loc_to_name(val, name)
-                self.set_value(name, val)
-            # See visit_While: only the enclosing dry run observes this loop's
-            # results. The final lowering still generates the real body.
-            if not self._loop_carry_discovery_depth:
-                self.visit_compound_statement(node.body)
-            self.scf_stack.pop()
-            yield_handles = flatten_values_to_ir(self.lscope[name] for name in names)
+            for_op_body = for_op.body
+            with ir.InsertionPoint(for_op_body):
+                block_handles = [for_op_body.arguments[i + 1] for i in range(len(init_handles))]
+                block_args = unflatten_ir_values(block_handles, init_tys)
+                for name, val in zip(names, block_args):
+                    self._maybe_set_loc_to_name(val, name)
+                    self.set_value(name, val)
+                # See visit_While: only the enclosing dry run observes this loop's
+                # results. The final lowering still generates the real body.
+                if not self._loop_carry_discovery_depth:
+                    self.visit_compound_statement(node.body)
+                self.scf_stack.pop()
+                yield_handles = flatten_values_to_ir(self.lscope[name] for name in names)
 
-            # create YieldOp
-            if len(yield_handles) > 0:
-                self.builder.create_yield_op(yield_handles)
-            for_op_region = for_op_body.get_parent()
-            assert for_op_region.size() == 1, "We use SCF, so the loop body should only have one block"
+                scf.yield_(yield_handles)
+            for_op_region = for_op_body.region
+            assert len(for_op_region.blocks) == 1, "We use SCF, so the loop body should only have one block"
 
             # update induction variable with actual value, and replace all uses
-            self.builder.set_insertion_point_to_start(for_op_body)
-            iv = for_op.get_induction_var()
-            if negative_step:
-                iv = self.builder.create_sub(ub, iv)
-                iv = self.builder.create_add(iv, lb)
-            iv_placeholder.replace_all_uses_with(iv)
-            self.set_value(node.target.id, language.core.tensor(iv, iv_type))
-            self._maybe_set_loc_to_name(iv, node.target.id)
+            with ir.InsertionPoint.at_block_begin(for_op_body):
+                iv = for_op.induction_variable
+                if negative_step:
+                    iv = arith.subi(ub, iv)
+                    iv = arith.addi(iv, lb)
+                iv_placeholder.replace_all_uses_with(iv)
+                self.set_value(node.target.id, language.core.tensor(iv, iv_type))
+                self._maybe_set_loc_to_name(iv, node.target.id)
 
         # update lscope & local_defs (ForOp defines new values)
-        result_handles = [for_op.get_result(i) for i in range(len(init_handles))]
+        result_handles = list(for_op.results)
         result_values = unflatten_ir_values(result_handles, init_tys)
         for name, val in zip(names, result_values):
             self.set_value(name, val)
@@ -1456,14 +1406,14 @@ class CodeGenerator(ast.NodeVisitor):
         arg_types = [arg.type for arg in args]
         fn_name = mangle_fn(get_full_name(fn), arg_types, caller_context)
         # generate function def if necessary
-        if not self.module.has_function(fn_name):
+        if fn_name not in self.function_ret_types:
             # If the callee is not set, we use the same debug setting as the caller
             prototype = ASTFunction([], arg_types, dict())
             generator = CodeGenerator(self.context, prototype, fn.get_capture_scope(), module=self.module, jit_fn=fn,
                                       function_name=fn_name, function_types=self.function_ret_types,
                                       noinline=fn.noinline, file_name=fn.file_name, begin_line=fn.def_file_line_number,
-                                      begin_col=fn.def_file_col_number, options=self.builder.options,
-                                      codegen_fns=self.builder.codegen_fns, module_map=self.builder.module_map,
+                                      begin_col=fn.def_file_col_number, options=self.options,
+                                      codegen_fns=self.codegen_fns, module_map=self.module_map,
                                       caller_context=caller_context, is_gluon=self.is_gluon)
             try:
                 generator.visit(fn.parse())
@@ -1477,10 +1427,10 @@ class CodeGenerator(ast.NodeVisitor):
             self.function_ret_types[fn_name] = callee_ret_type
         else:
             callee_ret_type = self.function_ret_types[fn_name]
-        symbol = self.module.get_function(fn_name)
+        symbol = ir.SymbolTable(self.module.operation)[fn_name]
         args_val = flatten_values_to_ir(args)
-        call_op = self.builder.call(symbol, args_val)
-        handles = [call_op.get_result(i) for i in range(call_op.get_num_results())]
+        result_types = ir.FunctionType(symbol.attributes["function_type"].value).results
+        handles = list(defining_op(tt.call(result_types, fn_name, args_val)).results)
         return next(unflatten_ir_values(handles, [callee_ret_type]))
 
     def call_Function(self, node, fn, args, kws):
@@ -1632,8 +1582,8 @@ class CodeGenerator(ast.NodeVisitor):
         lhs = self.visit(node.value)
         if isinstance(lhs, ModuleType):
             # follow module_map until reaching fixed-point:
-            while (name := lhs.__name__) in self.builder.module_map:
-                lhs = self.builder.module_map[name]
+            while (name := lhs.__name__) in self.module_map:
+                lhs = self.module_map[name]
                 if lhs.__name__ == name:
                     break
         return self.get_Attribute(lhs, node.attr)
@@ -1667,17 +1617,15 @@ class CodeGenerator(ast.NodeVisitor):
         if node is None:
             return
         last_node = self.cur_node
-        last_loc = self.builder.get_loc()
         self.cur_node = node
-        if hasattr(node, 'lineno') and hasattr(node, 'col_offset'):
-            here_loc = self.builder.create_loc(self.file_name, self.begin_line + node.lineno,
-                                               self.begin_col + node.col_offset)
-            if self.name_loc_as_prefix is not None:
-                self.builder.set_loc(self.builder.create_name_loc(self.name_loc_as_prefix, here_loc))
-            else:
-                self.builder.set_loc(here_loc)
         try:
-            ret = super().visit(node)
+            if self.line_info and hasattr(node, 'lineno') and hasattr(node, 'col_offset'):
+                loc = ir.Location.file(self.file_name, self.begin_line + node.lineno, self.begin_col + node.col_offset)
+                if self.name_loc_as_prefix is not None:
+                    loc = ir.Location.name(self.name_loc_as_prefix, loc)
+                with loc:
+                    return super().visit(node)
+            return super().visit(node)
         except CompilationError:
             raise
         except Exception as e:
@@ -1686,15 +1634,8 @@ class CodeGenerator(ast.NodeVisitor):
             # Wrap the error in a CompilationError which contains the source
             # of the @jit function.
             raise CompilationError(self.jit_fn.src, self.cur_node, repr(e)) from None
-
-        # Reset the location to the last one before the visit
-        if last_loc:
-            # If last_loc doesn't already have a name, set its name.
-            if self.name_loc_as_prefix is not None and last_loc.get_name() is None:
-                last_loc.set_name(self.name_loc_as_prefix)
+        finally:
             self.cur_node = last_node
-            self.builder.set_loc(last_loc)
-        return ret
 
     def generic_visit(self, node):
         raise self._unsupported(node, "unsupported AST node type: {}".format(type(node).__name__))
@@ -1745,6 +1686,11 @@ class CodeGenerator(ast.NodeVisitor):
 
 
 def ast_to_ttir(fn, src, context, options, codegen_fns, module_map, module=None):
+    with context, ir.Location.unknown():
+        return _ast_to_ttir(fn, src, context, options, codegen_fns, module_map, module)
+
+
+def _ast_to_ttir(fn, src, context, options, codegen_fns, module_map, module):
     arg_types = [None] * len(fn.arg_names)
 
     for k, v in src.signature.items():
@@ -1782,11 +1728,6 @@ def ast_to_ttir(fn, src, context, options, codegen_fns, module_map, module=None)
                               begin_col=fn.def_file_col_number, options=options, codegen_fns=codegen_fns,
                               module_map=module_map, module=module, is_gluon=fn.is_gluon())
     generator.visit(fn.parse())
-    module = generator.module
-    # module takes ownership of the context
-    module.context = context
-    if not module.verify():
-        if not fn.is_gluon():
-            print(module)
-        raise RuntimeError("error encountered during parsing")
-    return module
+    with source_diagnostics(context, "error encountered during parsing"):
+        generator.module.operation.verify()
+    return generator.module

@@ -15,12 +15,12 @@ def smid(_semantic=None):
 
 @core.builtin
 def num_threads(_semantic=None):
-    return core.constexpr(_semantic.builder.options.num_warps * 32)
+    return core.constexpr(_semantic.options.num_warps * 32)
 
 
 @core.builtin
 def num_warps(_semantic=None):
-    return core.constexpr(_semantic.builder.options.num_warps)
+    return core.constexpr(_semantic.options.num_warps)
 
 
 # ----- FP8E4M3B15 ------

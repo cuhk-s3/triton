@@ -73,14 +73,54 @@ For a component-based SDK installation, include `mlir-python-sources`.
 
 Triton builds MLIR's Python core into `libtriton` so that both APIs share the same
 MLIR runtime. Use `from triton._C.mlir.ir import Context` for compiler contexts.
-The existing `triton._C.libtriton.ir.context` name aliases that class.
+The Python frontend constructs IR with these bindings. CMake runs
+`mlir-tblgen` on the dialect definitions to generate Python builders, OpViews and enums
+alongside the MLIR package. Rebuild after changing the TableGen definitions.
+
+### Migrating compiler extensions
+
+Use the bundled bindings so the frontend, pass manager and target backend share
+the same context. The private IR object bindings have been removed.
+
+| Previous interface | Bundled MLIR Python interface |
+| --- | --- |
+| `libtriton.ir.context()` | `triton._C.mlir.ir.Context()` |
+| `ir.builder` and `gluon_ir.GluonOpBuilder` | `Location`, `InsertionPoint` and dialect functions |
+| `ir.module` and `ir.parse_mlir_module(path, ctx)` | `Module.create()` and `Module.parseFile(str(path), ctx)` |
+| `module.str_nodebug()` | `module.operation.get_asm()` |
+| `module.walk(callback)` | `module.operation.walk(callback)` with a `WalkResult` return value |
+| Operation accessors | `op.name`, `op.operands`, `op.results`, `op.regions` and `op.attributes` |
+| Native builder extension callbacks | [Plugin API v3 and Python builtins](examples/plugins/README.md#building-operations-in-python) |
+
+Import dialects from `triton._C.mlir.dialects`. Use `tt_ops` for Triton,
+`ttg_ops` for TritonGPU, `ttng_ops` for TritonNvidiaGPU and `gluon_ops` for
+Gluon. Prefer the generated functions, such as `arith.addf(x, y)` and
+`scf.if_(result_types, condition)`. They return an OpView for zero results,
+an OpResult for one result, or an OpResultList for multiple results. For
+operations with regions, use the returned view or the results' `owner` to
+access the regions.
+
+During a JIT builtin call, the frontend has already established the
+context, location and insertion point. Outside compilation, enter those scopes
+explicitly. Use `Type.parse` and `Attribute.parse` for dialect-specific forms
+without Python factories. Use `Operation.create` when a generated constructor
+cannot express the required operands or results.
+
+Builtins can read compilation options from `_semantic.options` and backend
+callbacks from `_semantic.codegen_fns`. Pass the options to
+`dtype.to_ir(_semantic.options)` for target-specific type checks. Layout and
+cache policy attributes use `_to_ir()`. To emit into a nested block, use
+`with ir.InsertionPoint(block):`. The enclosing insertion point and location
+are restored when their respective MLIR scopes exit.
+
+### Registering dialects and running passes
 
 The bundled MLIR bindings support dialect registration and textual pass
 pipelines. For example, to optimize TTIR in place:
 
 ```python
 from triton._C.libtriton import ir, nvidia
-from triton._C.mlir.ir import Context, DialectRegistry
+from triton._C.mlir.ir import Context, DialectRegistry, Module
 from triton._C.mlir.passmanager import PassManager
 
 with Context() as ctx:
@@ -89,7 +129,7 @@ with Context() as ctx:
     nvidia.register_dialects(registry)
     ctx.append_dialect_registry(registry)
     ctx.load_all_available_dialects()
-    module = ir.parse_mlir_module("kernel.ttir", ctx)
+    module = Module.parseFile("kernel.ttir", ctx)
     pm = PassManager(context=ctx)
     pm.add("canonicalize,triton-combine,cse")
     pm.run(module.operation)

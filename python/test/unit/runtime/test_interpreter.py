@@ -3,7 +3,7 @@ import pytest
 import itertools
 
 from triton._C.libtriton import interpreter as _interpreter
-from triton._C.libtriton import ir
+from triton._C.mlir.dialects import tt_enums
 import triton.language as tl
 from triton.runtime import interpreter
 
@@ -23,7 +23,7 @@ def test_bf16_to_fp16_rounding_and_overflow():
         dtype=np.uint16)
     src = interpreter.TensorHandle(bits, tl.bfloat16)
     with np.errstate(over="ignore"):
-        result = interpreter.InterpreterBuilder().create_fp_to_fp(src, tl.float16, ir.ROUNDING_MODE.RTNE)
+        result = interpreter.InterpreterBuilder().fp_to_fp(tl.float16, src, rounding=tt_enums.RoundingMode.RTNE)
     np.testing.assert_array_equal(result.data.view(np.uint16), expected)
 
 
@@ -31,7 +31,7 @@ def test_fp16_to_bf16_exact_values():
     bits = np.array([0x0000, 0x8000, 0x3C00, 0xBC00, 0x3C08, 0x0001, 0x7C00, 0xFC00, 0x7E00], dtype=np.uint16)
     expected = np.array([0x0000, 0x8000, 0x3F80, 0xBF80, 0x3F81, 0x3380, 0x7F80, 0xFF80, 0x7FC0], dtype=np.uint16)
     src = interpreter.TensorHandle(bits.view(np.float16), tl.float16)
-    result = interpreter.InterpreterBuilder().create_fp_to_fp(src, tl.bfloat16, ir.ROUNDING_MODE.RTNE)
+    result = interpreter.InterpreterBuilder().fp_to_fp(tl.bfloat16, src, rounding=tt_enums.RoundingMode.RTNE)
     np.testing.assert_array_equal(result.data, expected)
 
 
@@ -45,14 +45,14 @@ def test_atomic_poll_tensor_shares_timeout(monkeypatch) -> None:
     clock = itertools.count()
     monkeypatch.setattr(interpreter.time, "perf_counter_ns", lambda: next(clock))
     loads = []
-    original_load = builder.create_load
+    original_load = builder.load
 
-    def load(element_ptr, *args):
+    def load(element_ptr, *args, **kwargs):
         loads.append(element_ptr.data.item())
-        return original_load(element_ptr, *args)
+        return original_load(element_ptr, *args, **kwargs)
 
-    monkeypatch.setattr(builder, "create_load", load)
-    result = builder.create_atomic_poll(ptr, expected, timeout, None, None)
+    monkeypatch.setattr(builder, "load", load)
+    result = builder.atomic_poll(ptr, expected, None, None, timeout=timeout)
 
     np.testing.assert_array_equal(result.data, [False, False, True])
     # The first element exhausts the budget; later elements still get one load.
@@ -117,7 +117,7 @@ def test_fma_broadcast_and_strides(dtype):
     y = np.array(2, dtype=dtype)
     z = np.arange(2, dtype=dtype)
     handles = [interpreter.TensorHandle(value, getattr(tl, dtype)) for value in (x, y, z)]
-    result = interpreter.InterpreterBuilder().create_fma(*handles)
+    result = interpreter.InterpreterBuilder().fma(*handles)
     assert result.data.shape == x.shape
     assert result.data.dtype == np.dtype(dtype)
     np.testing.assert_array_equal(result.data, x * y + z)
@@ -136,12 +136,16 @@ def test_dot_scaled_e8m0_boundaries(compute_type, signed_scale, rhs_scale):
     values = interpreter.TensorHandle(values.T if rhs_scale else values, tl.uint8)
     normal_bits = 0x3F80 if compute_type == tl.bfloat16 else 0x3C00
     normal = interpreter.TensorHandle(np.full((32, 32), normal_bits, dtype=np.uint16), compute_type)
-    normal_format = ir.ScaleDotElemTypeTY.BF16 if compute_type == tl.bfloat16 else ir.ScaleDotElemTypeTY.FP16
-    scaled_operand = (values, scales, ir.ScaleDotElemTypeTY.E2M1)
+    normal_format = tt_enums.ScaleDotElemType.BF16 if compute_type == tl.bfloat16 else tt_enums.ScaleDotElemType.FP16
+    scaled_operand = (values, scales, tt_enums.ScaleDotElemType.E2M1)
     normal_operand = (normal, None, normal_format)
     lhs, rhs = (normal_operand, scaled_operand) if rhs_scale else (scaled_operand, normal_operand)
     acc = interpreter.TensorHandle(np.zeros((32, 32), dtype=np.float32), tl.float32)
-    result = interpreter.InterpreterBuilder().create_dot_scaled(*lhs, *rhs, False, True, True, acc)
+    lhs, a_scale, a_format = lhs
+    rhs, b_scale, b_format = rhs
+    result = interpreter.InterpreterBuilder().dot_scaled(tl.block_type(tl.float32, [32, 32]), lhs, rhs, acc, a_format,
+                                                         b_format, False, a_scale=a_scale, b_scale=b_scale,
+                                                         lhs_k_pack=True, rhs_k_pack=True)
 
     minimum = 2.0**-122 if compute_type == tl.bfloat16 else 0.0
     expected = np.repeat(np.array([minimum, 32.0, 64.0, np.nan], dtype=np.float32), 8)[:, None]

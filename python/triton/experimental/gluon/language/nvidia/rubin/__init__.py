@@ -2,14 +2,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from triton.experimental.gluon.language import _ir as ir
 from triton.experimental.gluon.language._core import _unwrap_if_constexpr, builtin
 
 from ..blackwell import (
     CachePolicy,
     FractionalEvictionPolicy,
     TensorMemoryLayout,
-    _TensorMemoryLinearLayout,
     _packed_arith,
+    _TensorMemoryLinearLayout,
     add2,
     allocate_tensor_memory,
     async_copy,
@@ -23,13 +24,13 @@ from ..blackwell import (
     mma_v2,
     mul2,
     sub2,
-    tensor_memory_descriptor,
-    tensor_memory_descriptor_type,
     tcgen05_commit,
     tcgen05_copy,
     tcgen05_mma,
     tcgen05_mma_barrier_count,
     tcgen05_mma_scaled,
+    tensor_memory_descriptor,
+    tensor_memory_descriptor_type,
     tma,
 )
 from ..blackwell import TensorMemoryScalesLayout as _BlackwellTensorMemoryScalesLayout
@@ -111,8 +112,8 @@ class TensorMemoryScalesLayout(_BlackwellTensorMemoryScalesLayout):
         super().__setattr__("block_rep_order", _unwrap_if_constexpr(self.block_rep_order))
         assert self.block_rep_order in ("mnThenK", "kThenMn")
 
-    def _to_ir(self, builder):
-        return builder.get_tensor_memory_scales_layout([list(basis) for basis in self.cga_layout], self.block_rep_order)
+    def _to_ir(self):
+        return ir.tensor_memory_scales([list(basis) for basis in self.cga_layout], self.block_rep_order)
 
     def mangle(self) -> str:
         cga_layout_str = "_".join("~".join(map(str, basis)) for basis in self.cga_layout)
