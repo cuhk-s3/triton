@@ -51,3 +51,32 @@ use the decision ID to disambiguate it, for example ``x#3``.
 To select by index, use ``dials={"layout-choices": {"0.3": 1}}`` for
 candidate 1 at decision 3 of pass 0. All indices start at zero.
 You cannot combine ``layout-choices`` with ``named_layouts``.
+
+Using a custom pipeline
+-----------------------
+
+The built-in Triton TTGIR builder attaches a trace reader to each of its
+four layout passes through ``passes.autodial.add_traced_layout_pass``.
+Only the first pass accepts names. The readers and candidate selections
+cannot be serialized as MLIR text.
+
+To customize TTIR while tracing layouts, export without layout options
+and pass only the edited TTIR stage. Using the kernel and tensors above:
+
+.. code-block:: python
+
+   from triton.compiler import make_backend
+   from triton.runtime import driver
+
+   backend = make_backend(driver.active.get_current_target())
+   ttir = backend.get_default_pipeline()["ttir"]
+   ttir = ttir.replace("triton-combine", "cse,triton-combine", 1)
+   compiled = add_transposed.warmup(
+       a, b, c, grid=(1,), pipeline={"ttir": ttir}, dials={"layout-trace": True}
+   )
+   print(compiled.metadata.layout_space)
+
+Supplying a ``ttgir`` replacement with tracing or layout overrides raises
+``ValueError``, even if the text matches the default. Rediscover candidates
+after changing the pipeline, target or specialization. An earlier pass
+can change the numbering and available layouts in later passes.

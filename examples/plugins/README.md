@@ -1,12 +1,15 @@
 # Triton TTIR and TTGIR Out of Tree Plugin Passes
 
 ## Overview
-Triton’s existing pass pipelines are assembled in the various extended compiler.py files that live in Triton’s backends. Currently when we want to insert
-passes either for downstream optimizations, custom ops, or instrumentation it is required for the compiler.py file itself to be modified and all of Triton to be
-recompiled.
+For existing CUDA passes, use [AutoDial](../../docs/autodial/autodial.rst)
+to change supported options or `pipeline` to edit the pass sequence.
+Triton includes the AutoDial bindings in its native library. These options
+require no external plugin.
 
-In order to allow for more downstream configurability we have implemented a custom MLIR level (TTIR and TTGIR) pass plugin and configuration system that allows for either
-overriding the compiler.py pipeline entirely or inserting passes and custom ops through a compiler pipeline hook. Example use cases include:
+Use a plugin to register new passes or dialects. Examples 2 and 3 show
+how to insert a registered pass with a Python stage hook or a CUDA stage
+string. Common uses include:
+
 - Custom ops and lowering passes
 - Custom optimization passes
 - Instrumentation and analysis passes
@@ -254,6 +257,12 @@ h = kernel[(1,)](BLOCK_SIZE=1024, pipeline={"ttir": ttir})
 print(h.asm["ttir"])
 ```
 
+To combine this plugin with a TTIR dial, export with the dial already
+set, for example `backend.get_default_pipeline({"dials": {"combine-addptr": False}})`.
+Edit the returned TTIR as above. Launch-time MLIR dials apply only to stages
+the backend still builds. Leave `ttgir` out of the replacement dictionary
+when using AutoDial layout tracing.
+
 ## Example 4: Editing complete CUDA stages outside the compiler
 
 Save the exported sequences as JSON, edit them and load them for another
@@ -262,6 +271,7 @@ the entire main MLIR pass sequence, including required conversions.
 
 ```python
 import json
+import pathlib
 
 path = pathlib.Path("pipeline.json")
 path.write_text(json.dumps(defaults, indent=2))

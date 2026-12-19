@@ -5,6 +5,29 @@ Pass ``dials`` when launching a JIT kernel. For example,
 ``kernel[grid](x, y, dials={"llvm-opt-level": 2})`` selects LLVM IR
 optimization level 2. Omit a dial to keep the default for your revision.
 
+A launch-time ``dials`` dictionary replaces the entire ``@triton.jit(dials=...)``
+preset for that launch. Pass ``dials={}`` to clear the preset.
+
+Inspecting an injected option
+-----------------------------
+
+Export the pipeline on the active CUDA device to inspect the effective
+MLIR options without running a kernel. This example disables one pattern
+in ``triton-combine`` and keeps the other patterns at their defaults.
+
+.. code-block:: python
+
+   from triton.compiler import make_backend
+   from triton.runtime import driver
+
+   backend = make_backend(driver.active.get_current_target())
+   options = {"dials": {"combine-addptr": False}}
+   ttir = backend.get_default_pipeline(options)["ttir"]
+   print(ttir)  # Look for combine-addptr=false inside triton-combine.
+
+Use ``kernel[grid](x, y, output, n, **options)`` to apply the dial directly.
+To edit the pass order too, see :ref:`autodial-pipeline`.
+
 To compare configurations, keep inputs, scheduling and kernel meta-parameters
 fixed. Check outputs against the operator's tolerance before timing, then
 alternate baseline and candidate runs. Changes in instruction order can
@@ -45,7 +68,7 @@ toolchain versions when reproducing a result.
    Unreleased,"Compiler annotations, preserved relocations and warnings for spills and local memory now have individual ptxas switches. Previously they required raw flags. All default to off.","Check duplicate raw flags, cubin metadata and presets using --warning-as-error."
    Unreleased,"CUDA previously accepted only positional layout overrides. New JIT keywords choices and decisions select propagated layouts by variable name. Trace records now include variable.","Refresh saved digests and verify first-pass names and output on elementwise workloads."
    Unreleased,"The draft choices and decisions keywords are replaced by named_layouts. Each variable now maps directly to its layout.","Inline each referenced layout in launch presets and recheck first-pass matches."
-   Unreleased,"Rebased onto ae92c6a4c1. Explicit MLIR options and layout data now use AutoDial nanobind functions with upstream PassManager. Defaults retain textual pipelines.","Recheck exported stages, cached presets and named layout decisions. On SM121 default pipeline replay matched all compiled artifacts for vector add, softmax, FP16 matmul and Gluon memcpy. Numerical checks and the named layout example passed."
+   8d23a0d896,"Rebased onto ae92c6a4c1. Explicit MLIR options and layout data now use AutoDial nanobind functions with upstream PassManager. Defaults retain textual pipelines.","Recheck exported stages, cached presets and named layout decisions. On SM121 default pipeline replay matched all compiled artifacts for vector add, softmax, FP16 matmul and Gluon memcpy. Numerical checks and the named layout example passed."
 
 Reading the tables
 ------------------
@@ -76,7 +99,7 @@ TTIR, TTGIR, Gluon and LLIR refer to ``make_ttir``, ``make_ttgir``,
 ``gluon_to_ttgir`` and ``make_llir``, respectively. The first nine switches
 control existing pass calls. Nested passes and sanitizer cleanup remain
 unchanged. ``_add_canonicalizer`` controls common
-canonicalization passes in TTIR, TTGIR and LLIR. The last two dials affect
+canonicalization passes in TTIR, TTGIR and LLIR. The last two MLIR dials affect
 hardware-dependent layouts. Check loads and stores when reviewing those layouts.
 
 See :doc:`layout-search-space` for a CUDA JIT example using ``named_layouts``.
@@ -92,7 +115,7 @@ The nine switches following ``llir-cse`` control individual calls.
 Both the parent and the call must be enabled. ``_add_loop_aware_cse``
 checks ``loop-aware-cse`` for the three TTGIR calls (before loop optimization,
 after its canonicalizer and after instruction reordering) and the Gluon call.
-``_add_optional_pass`` checks ``llir-cse`` after LLVM IR canonicalization
+``_build_llir_pipeline`` checks ``llir-cse`` after LLVM IR canonicalization
 and again after the final common canonicalizer.
 ``_add_combine_tensor_select_and_if`` checks
 ``combine-tensor-select-and-if`` at the existing target-dependent location
@@ -108,7 +131,7 @@ With branch simplification disabled, a select still used inside the branch
 cannot become a result of that same conditional. The two switches preserve
 numerical policy. Check nested control flow before automatic use.
 
-Both ``passes.autodial.add_gluon_canonicalizer`` calls in ``_build_gluon_pipeline``
+Both cleanup sites in ``_build_gluon_pipeline``
 share three options in ``Canonicalize::runOnOperation``. They control
 liveness-based dead loop argument elimination, arithmetic dialect and
 operation patterns, and broadcast, expand_dims and reshape patterns.
@@ -323,14 +346,15 @@ With annotations alone the cubin was 10872 bytes. Runtime was not measured.
    ptxas-reg-alloc-opt-level,make_cubin,int --regAllocOptLevel,2,Keep default,No
    ptxas-options,make_cubin,str of space-separated flags,ptx_options,Review each flag,No
 
-Scope of the unreleased changes
--------------------------------
+Revision and coverage
+---------------------
 
-The comparison with ``390588ff63677c6d1503dbcb37a07a0db7ad3320`` covers
-the CUDA backend, pass bindings and LLVM bindings. The tables retain all
-40 previous keys and add 43 manual controls. The count includes individual
-pass calls and dynamically constructed ptxas names. Each native option inside
-``llvm-flags`` or ``ptxas-options`` does not count as another dial.
+At ``8d23a0d896``, the tables list 44 MLIR controls, 21 LLVM controls and
+19 ptxas controls. Of these, 83 are keys in ``dials``. The remaining
+control, ``named_layouts``, is a separate CUDA keyword. The count includes
+individual pass sites and dynamically constructed ptxas keys. Options
+inside ``llvm-flags`` or ``ptxas-options`` count only through their parent key.
+The separate ``pipeline`` keyword replaces whole stages.
 
 Registered LLVM options such as ``licm-mssa-optimization-cap`` and
 ``forget-scev-loop-unroll`` use ``llvm-flags``. Check availability in the
@@ -526,6 +550,8 @@ All combinations preserved GB10 softmax and Gluon memcpy results and PTX.
 Offline SM80 softmax PTX also matched. Gluon reproducers showed both switches
 on the frontend and LLIR calls.
 
+.. _autodial-pipeline:
+
 CUDA MLIR pipeline customization
 --------------------------------
 
@@ -543,10 +569,15 @@ It ignores any supplied ``pipeline`` overrides.
    target = driver.active.get_current_target()
    backend = make_backend(target)
    options = {"num_warps": 4, "num_stages": 3}
-   pipeline = backend.get_default_pipeline(options)
+   defaults = backend.get_default_pipeline(options)
+   pipeline = {"ttir": defaults["ttir"]}
    pipeline["ttir"] = pipeline["ttir"].replace("triton-combine", "cse,triton-combine", 1)
    kernel[grid](x, y, output, n, pipeline=pipeline, **options)
    compiled = triton.compile(src, target=target, options=dict(options, pipeline=pipeline))
+
+Only TTIR is replaced here. The backend still builds TTGIR and LLIR
+using launch options. If you change a TTIR dial after export, regenerate
+the TTIR string to include that change. A supplied stage string is final.
 
 For Gluon, import ``Language`` from ``triton.backends.compiler`` and call
 ``backend.get_default_pipeline(options, language=Language.GLUON)``.
