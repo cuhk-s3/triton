@@ -69,6 +69,7 @@ toolchain versions when reproducing a result.
    Unreleased,"CUDA previously accepted only positional layout overrides. New JIT keywords choices and decisions select propagated layouts by variable name. Trace records now include variable.","Refresh saved digests and verify first-pass names and output on elementwise workloads."
    Unreleased,"The draft choices and decisions keywords are replaced by named_layouts. Each variable now maps directly to its layout.","Inline each referenced layout in launch presets and recheck first-pass matches."
    8d23a0d896,"Rebased onto ae92c6a4c1. Explicit MLIR options and layout data now use AutoDial nanobind functions with upstream PassManager. Defaults retain textual pipelines.","Recheck exported stages, cached presets and named layout decisions. On SM121 default pipeline replay matched all compiled artifacts for vector add, softmax, FP16 matmul and Gluon memcpy. Numerical checks and the named layout example passed."
+   Unreleased,"Moved the JIT pipeline option from launch and warmup to the Triton and Gluon decorators. Stage defaults and direct compilation options are unchanged.","Move pipeline presets to decoration time. Recheck exported stages for each target and autotune configuration, cache reuse and layout tracing."
 
 Reading the tables
 ------------------
@@ -354,7 +355,7 @@ At ``8d23a0d896``, the tables list 44 MLIR controls, 21 LLVM controls and
 control, ``named_layouts``, is a separate CUDA keyword. The count includes
 individual pass sites and dynamically constructed ptxas keys. Options
 inside ``llvm-flags`` or ``ptxas-options`` count only through their parent key.
-The separate ``pipeline`` keyword replaces whole stages.
+The separate ``pipeline`` decorator keyword replaces whole stages.
 
 Registered LLVM options such as ``licm-mssa-optimization-cap`` and
 ``forget-scev-loop-unroll`` use ``llvm-flags``. Check availability in the
@@ -563,6 +564,7 @@ It ignores any supplied ``pipeline`` overrides.
 .. code-block:: python
 
    import triton
+   import triton.language as tl
    from triton.compiler import make_backend
    from triton.runtime import driver
 
@@ -572,17 +574,37 @@ It ignores any supplied ``pipeline`` overrides.
    defaults = backend.get_default_pipeline(options)
    pipeline = {"ttir": defaults["ttir"]}
    pipeline["ttir"] = pipeline["ttir"].replace("triton-combine", "cse,triton-combine", 1)
-   kernel[grid](x, y, output, n, pipeline=pipeline, **options)
+
+   @triton.jit(pipeline=pipeline)
+   def kernel(x, y, output, n):
+       i = tl.program_id(0) * 256 + tl.arange(0, 256)
+       mask = i < n
+       a = tl.load(x + i, mask=mask)
+       b = tl.load(y + i, mask=mask)
+       tl.store(output + i, a + b, mask=mask)
+
+   grid = (triton.cdiv(n, 256),)
+   kernel[grid](x, y, output, n, **options)
+
+The decorator copies the stage dictionary. To use different sequences,
+decorate a new kernel. Passing ``pipeline=`` to a JIT launch or ``warmup``
+raises ``TypeError``. The launch can still supply ``dials`` and ``named_layouts``.
+For direct compilation, pass the stage dictionary explicitly with the source:
+
+.. code-block:: python
+
+
    compiled = triton.compile(src, target=target, options=dict(options, pipeline=pipeline))
 
 Only TTIR is replaced here. The backend still builds TTGIR and LLIR
 using launch options. If you change a TTIR dial after export, regenerate
 the TTIR string to include that change. A supplied stage string is final.
 
-For Gluon, import ``Language`` from ``triton.backends.compiler`` and call
+For ``@gluon.jit(pipeline=pipeline)``, import ``Language`` from ``triton.backends.compiler`` and call
 ``backend.get_default_pipeline(options, language=Language.GLUON)``.
 Regenerate the text when changing targets, compiler options, plugins or
-instrumentation. For autotuned kernels, generate it for the actual configuration.
+instrumentation. An autotuned kernel shares one decorator pipeline across
+configurations. Only replace stages compatible with every configuration.
 
 Stage reference
 ~~~~~~~~~~~~~~~

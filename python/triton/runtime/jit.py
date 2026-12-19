@@ -610,13 +610,11 @@ def _replace_jit_callables(obj):
 
 
 def compute_cache_key(kernel_key_cache, specialization, options):
-    if "pipeline" in options or "dials" in options or "named_layouts" in options:
+    if "dials" in options or "named_layouts" in options:
         options = options.copy()
-        for name in ("pipeline", "dials", "named_layouts"):
+        for name in ("dials", "named_layouts"):
             if name in options:
-                value = options.pop(name)
-                if name != "pipeline" or value:
-                    options[name] = json.dumps(value, sort_keys=True)
+                options[name] = json.dumps(options.pop(name), sort_keys=True)
     options_key = str(options)
     key = (tuple(specialization), options_key)
     cache_key = kernel_key_cache.get(key, None)
@@ -716,6 +714,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return {}, {}, target, backend, binder
 
     def _pack_args(self, backend, kwargs, bound_args, specialization, options):
+        if self._pipeline:
+            options["pipeline"] = self._pipeline
         # Backends can mutate the dictionary while resolving option defaults.
         parsed_options = backend.parse_options(options.copy())
         # signature
@@ -756,6 +756,11 @@ class JITFunction(JITCallable, KernelInterface[T]):
         # specialization is list[tuple[str, Any]], where first element of tuple is
         # the type and the second parameter is the 'specialization' value.
         bound_args, specialization, options = binder(*args, **kwargs)
+        if "pipeline" in options:
+            raise TypeError("Pass pipeline= to the @jit decorator, not to a kernel launch or warmup")
+        if self._pipeline:
+            # Keep the full stage text off the cache-hit path. _pack_args restores it on a miss.
+            options["pipeline"] = self._pipeline_hash
         if self._dials:
             options.setdefault("dials", self._dials)
 
@@ -802,7 +807,11 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return self._fn_name if self._repr is None else self._repr(_)
 
     def __init__(self, fn, version=None, do_not_specialize=None, do_not_specialize_on_alignment=None, debug=None,
-                 noinline=None, repr=None, launch_metadata=None, *, dials: dict[str, Any] | None = None):
+                 noinline=None, repr=None, launch_metadata=None, *, pipeline: dict[str, str] | None = None,
+                 dials: dict[str, Any] | None = None):
+        self._pipeline = dict(sorted(pipeline.items())) if pipeline else {}
+        self._pipeline_hash = hashlib.sha256(json.dumps(
+            self._pipeline).encode()).hexdigest() if self._pipeline else None
         self._dials = dict(dials) if dials is not None else {}
         do_not_specialize = do_not_specialize if do_not_specialize else []
         do_not_specialize_on_alignment = do_not_specialize_on_alignment if do_not_specialize_on_alignment else []
@@ -972,6 +981,7 @@ def jit(
     do_not_specialize_on_alignment: Optional[Iterable[int | str]] = None,
     debug: Optional[bool] = None,
     noinline: Optional[bool] = None,
+    pipeline: dict[str, str] | None = None,
     dials: dict[str, Any] | None = None,
 ) -> Callable[[T], JITFunction[T]]:
     ...
@@ -987,6 +997,7 @@ def jit(
     do_not_specialize_on_alignment: Optional[Iterable[int | str]] = None,
     debug: Optional[bool] = None,
     noinline: Optional[bool] = None,
+    pipeline: dict[str, str] | None = None,
     dials: dict[str, Any] | None = None,
 ) -> KernelInterface[T]:
     """
@@ -1005,6 +1016,8 @@ def jit(
 
     :param fn: the function to be jit-compiled
     :type fn: Callable
+    :param pipeline: Compiler stage names mapped to replacement pass sequences.
+        Set this at decoration time. Supported stages depend on the backend.
     :param dials: JSON-compatible compiler configuration forwarded to compilation stages.
         A launch-time dials dictionary replaces the decorator preset for that launch.
         Pass dials={} to compile without the preset.
@@ -1028,6 +1041,7 @@ def jit(
                 noinline=noinline,
                 repr=repr,
                 launch_metadata=launch_metadata,
+                pipeline=pipeline,
                 dials=dials,
             )
 

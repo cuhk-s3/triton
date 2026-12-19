@@ -61,7 +61,8 @@ Only the first pass accepts names. The readers and candidate selections
 cannot be serialized as MLIR text.
 
 To customize TTIR while tracing layouts, export without layout options
-and pass only the edited TTIR stage. Using the kernel and tensors above:
+and decorate the original Python function with only the edited TTIR stage.
+Using the kernel and tensors above:
 
 .. code-block:: python
 
@@ -71,9 +72,8 @@ and pass only the edited TTIR stage. Using the kernel and tensors above:
    backend = make_backend(driver.active.get_current_target())
    ttir = backend.get_default_pipeline()["ttir"]
    ttir = ttir.replace("triton-combine", "cse,triton-combine", 1)
-   compiled = add_transposed.warmup(
-       a, b, c, grid=(1,), pipeline={"ttir": ttir}, dials={"layout-trace": True}
-   )
+   custom = triton.jit(pipeline={"ttir": ttir})(add_transposed.fn)
+   compiled = custom.warmup(a, b, c, grid=(1,), dials={"layout-trace": True})
    print(compiled.metadata.layout_space)
 
 Supplying a ``ttgir`` replacement with tracing or layout overrides raises

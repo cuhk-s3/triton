@@ -253,13 +253,20 @@ defaults = backend.get_default_pipeline()
 ttir = defaults["ttir"].replace(
     "triton-loop-unroll", "tritongpu-plugin,triton-loop-unroll", 1
 )
-h = kernel[(1,)](BLOCK_SIZE=1024, pipeline={"ttir": ttir})
+
+
+@triton.jit(pipeline={"ttir": ttir})
+def custom_kernel(BLOCK_SIZE: tl.constexpr):
+    return
+
+
+h = custom_kernel[(1,)](BLOCK_SIZE=1024)
 print(h.asm["ttir"])
 ```
 
 To combine this plugin with a TTIR dial, export with the dial already
 set, for example `backend.get_default_pipeline({"dials": {"combine-addptr": False}})`.
-Edit the returned TTIR as above. Launch-time MLIR dials apply only to stages
+Edit the returned TTIR before decorating the kernel. Launch-time MLIR dials apply only to stages
 the backend still builds. Leave `ttgir` out of the replacement dictionary
 when using AutoDial layout tracing.
 
@@ -277,7 +284,8 @@ path = pathlib.Path("pipeline.json")
 path.write_text(json.dumps(defaults, indent=2))
 # Edit pipeline.json before loading it in the next launch.
 pipeline = json.loads(path.read_text())
-h = kernel[(1,)](BLOCK_SIZE=1024, pipeline=pipeline)
+restored_kernel = triton.jit(pipeline=pipeline)(kernel.fn)
+h = restored_kernel[(1,)](BLOCK_SIZE=1024)
 ```
 
 For Python callbacks that need direct access to the module, use the
