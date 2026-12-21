@@ -178,7 +178,7 @@ class _JITFunctionPickler(CloudPickler):
             obj._repr,
             obj.launch_metadata,
         )
-        kwargs = {"pipeline": obj._pipeline} if isinstance(obj, JITFunction) and obj._pipeline else {}
+        kwargs = {"dials": obj._dials} if isinstance(obj, JITFunction) and obj._dials else {}
         return _make_dynamic_jit_callable, (type(obj), args, kwargs, obj.src, obj.starting_line_number)
 
 
@@ -489,8 +489,7 @@ class ProcessPoolWarmupDispatcher:
                 module_name = None
                 qualified_name = None
                 try:
-                    pipeline = frozenset(function._pipeline.items())
-                    function_key = (type(function), function._fn_name, function.cache_key, pipeline)
+                    function_key = (type(function), function._fn_name, function.cache_key)
                     fn_bytes = self._serialized_function_payloads.get(function_key)
                     if fn_bytes is None:
                         fn_bytes = _jit_dumps(function)

@@ -542,6 +542,8 @@ class JITCallable:
                                  if isinstance(val, constexpr)]
             constexpr_globals.sort(key=lambda item: (item[0], repr(item[1])))
             self.hash += str(constexpr_globals)
+            if getattr(self, "_dials", None):
+                self.hash += json.dumps(self._dials, sort_keys=True)
             self.hash = hashlib.sha256(self.hash.encode("utf-8")).hexdigest()
         return self.hash
 
@@ -610,14 +612,13 @@ def _replace_jit_callables(obj):
 
 
 def compute_cache_key(kernel_key_cache, specialization, options):
-    options_key = str(options)
-    key = (tuple(specialization), options_key)
+    key = (tuple(specialization), str(options))
     cache_key = kernel_key_cache.get(key, None)
     if cache_key is not None:
         return cache_key
 
     # Replace JITCallable objects with their hash, so the cache key will change if the src is updated
-    cache_key = str(_replace_jit_callables(specialization)) + options_key
+    cache_key = str(_replace_jit_callables(specialization)) + str(options)
     kernel_key_cache[key] = cache_key
     return cache_key
 
@@ -749,8 +750,6 @@ class JITFunction(JITCallable, KernelInterface[T]):
         # specialization is list[tuple[str, Any]], where first element of tuple is
         # the type and the second parameter is the 'specialization' value.
         bound_args, specialization, options = binder(*args, **kwargs)
-        if "pipeline" in options:
-            raise TypeError("Pass pipeline= to the @jit decorator, not to a kernel launch or warmup")
 
         # add a cache field to the kernel specializations for kernel specific
         # pass pipelines
@@ -795,8 +794,10 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return self._fn_name if self._repr is None else self._repr(_)
 
     def __init__(self, fn, version=None, do_not_specialize=None, do_not_specialize_on_alignment=None, debug=None,
-                 noinline=None, repr=None, launch_metadata=None, *, pipeline: dict[str, str] | None = None):
-        self._pipeline = dict(pipeline or {})
+                 noinline=None, repr=None, launch_metadata=None, *, dials: dict[str, object] | None = None):
+        if dials is not None and not isinstance(dials, dict):
+            raise TypeError("dials must be a dictionary")
+        self._dials = copy.deepcopy(dials) if dials is not None else {}
         do_not_specialize = do_not_specialize if do_not_specialize else []
         do_not_specialize_on_alignment = do_not_specialize_on_alignment if do_not_specialize_on_alignment else []
 
@@ -965,7 +966,7 @@ def jit(
     do_not_specialize_on_alignment: Optional[Iterable[int | str]] = None,
     debug: Optional[bool] = None,
     noinline: Optional[bool] = None,
-    pipeline: dict[str, str] | None = None,
+    dials: dict[str, object] | None = None,
 ) -> Callable[[T], JITFunction[T]]:
     ...
 
@@ -980,7 +981,7 @@ def jit(
     do_not_specialize_on_alignment: Optional[Iterable[int | str]] = None,
     debug: Optional[bool] = None,
     noinline: Optional[bool] = None,
-    pipeline: dict[str, str] | None = None,
+    dials: dict[str, object] | None = None,
 ) -> KernelInterface[T]:
     """
     Decorator for JIT-compiling a function using the Triton compiler.
@@ -998,8 +999,7 @@ def jit(
 
     :param fn: the function to be jit-compiled
     :type fn: Callable
-    :param pipeline: Compiler stages mapped to replacement MLIR pipeline strings.
-        Set this at decoration time. Supported stages depend on the backend.
+    :param dials: Backend compiler settings fixed at decoration time.
     """
 
     def decorator(fn: T) -> JITFunction[T]:
@@ -1018,7 +1018,7 @@ def jit(
                 noinline=noinline,
                 repr=repr,
                 launch_metadata=launch_metadata,
-                pipeline=pipeline,
+                dials=dials,
             )
 
     if fn is not None:

@@ -197,14 +197,14 @@ void installTritonDAGScheduler() {
       ->setInitialValue(createTritonDAGScheduler);
 }
 
-std::unique_ptr<TargetMachine>
-createTargetMachine(llvm::Module *module, std::string proc,
-                    bool enable_fp_fusion, const std::string &features) {
+std::unique_ptr<TargetMachine> createTargetMachine(
+    llvm::Module *module, std::string proc, bool enable_fp_fusion,
+    const std::string &features,
+    bool disableLLVMOpt = mlir::triton::tools::getBoolEnv("DISABLE_LLVM_OPT")) {
   std::string error;
   auto target =
       llvm::TargetRegistry::lookupTarget(module->getTargetTriple(), error);
   llvm::TargetOptions opt;
-  bool disableLLVMOpt = mlir::triton::tools::getBoolEnv("DISABLE_LLVM_OPT");
   if (enable_fp_fusion)
     opt.AllowFPOpFusion = llvm::FPOpFusion::Fast;
   opt.TrapUnreachable = true;
@@ -297,24 +297,25 @@ translateLLVMIRToMIR(llvm::Module &module, const std::string &triple,
   return result;
 }
 
-std::string translateLLVMIRToASM(
-    llvm::Module &module, const std::string &triple, const std::string &proc,
-    const std::string &features, const std::vector<std::string> &flags,
-    bool enable_fp_fusion, bool isObject, bool canonicalizeGEP) {
+std::string translateLLVMIRToASM(llvm::Module &module,
+                                 const std::string &triple,
+                                 const std::string &proc,
+                                 const std::string &features,
+                                 const std::vector<std::string> &flags,
+                                 bool enable_fp_fusion, bool isObject,
+                                 bool canonicalizeGEP, bool disableLLVMOpt) {
   using namespace mlir;
 
   LLVMOptionSettings options;
   options.enable(flags);
   options.enablePrintAfterAllIfRequested();
-  options.enableFlagsFromDisableLLVMOptEnv();
   ScopedLLVMOptions optionScope(options.settings);
-
-  bool disableLLVMOpt = triton::tools::getBoolEnv("DISABLE_LLVM_OPT");
 
   // Set up target information before inlining so target-specific inline
   // compatibility checks use the backend's TTI.
   module.setTargetTriple(Triple(triple));
-  auto machine = createTargetMachine(&module, proc, enable_fp_fusion, features);
+  auto machine = createTargetMachine(&module, proc, enable_fp_fusion, features,
+                                     disableLLVMOpt);
   module.setDataLayout(machine->createDataLayout());
 
   // inline everything
@@ -640,12 +641,13 @@ void init_triton_llvm(py::module_ &m) {
          const std::string features, const std::vector<std::string> &flags) {
         LLVMOptionSettings options;
         options.enable(flags);
-        options.enableFlagsFromDisableLLVMOptEnv();
+        llvm::Triple targetTriple(triple);
+        if (!targetTriple.isNVPTX())
+          options.enableFlagsFromDisableLLVMOptEnv();
         options.enablePrintAfterAllIfRequested();
         ScopedLLVMOptions optionScope(options.settings);
 
         std::string error;
-        llvm::Triple targetTriple(triple);
         auto target = llvm::TargetRegistry::lookupTarget(targetTriple, error);
         if (!target) {
           throw std::runtime_error("target lookup error: " + error);
@@ -667,15 +669,19 @@ void init_triton_llvm(py::module_ &m) {
       [](llvm::Module *mod, const llvm::OptimizationLevel &opt,
          std::string arch, std::string features, std::vector<std::string> flags,
          bool enable_fp_fusion, bool disable_slp_vectorizer,
-         bool disable_vector_combine, bool expand_masked_div_rem) {
-        if (mlir::triton::tools::getBoolEnv("DISABLE_LLVM_OPT"))
+         bool disable_vector_combine, bool expand_masked_div_rem,
+         std::optional<bool> disable_llvm_opt) {
+        if (disable_llvm_opt
+                ? *disable_llvm_opt
+                : mlir::triton::tools::getBoolEnv("DISABLE_LLVM_OPT"))
           return;
         // Declare the same flags as codegen even though IR optimization does
         // not read them: compilations can only share the option registry, and
         // thus run in parallel, while their flag sets are identical.
         LLVMOptionSettings options;
         options.enable(flags);
-        options.enableFlagsFromDisableLLVMOptEnv();
+        if (!disable_llvm_opt.has_value())
+          options.enableFlagsFromDisableLLVMOptEnv();
         options.enablePrintAfterAllIfRequested();
         ScopedLLVMOptions optionScope(options.settings);
         using namespace llvm;
@@ -735,7 +741,7 @@ void init_triton_llvm(py::module_ &m) {
         std::unique_ptr<TargetMachine> targetMachine = nullptr;
         if (!arch.empty())
           targetMachine =
-              createTargetMachine(mod, arch, enable_fp_fusion, features);
+              createTargetMachine(mod, arch, enable_fp_fusion, features, false);
         PassBuilder pb(/*targetMachine=*/targetMachine.get(), tuningOptions,
                        std::nullopt, instrCbPtr);
 
@@ -788,6 +794,7 @@ void init_triton_llvm(py::module_ &m) {
       py::arg("disable_slp_vectorizer") = false,
       py::arg("disable_vector_combine") = false,
       py::arg("expand_masked_div_rem") = false,
+      py::arg("disable_llvm_opt") = py::none(),
       py::call_guard<py::gil_scoped_release>());
 
   m.def(
@@ -795,7 +802,7 @@ void init_triton_llvm(py::module_ &m) {
       [](std::string llvmIR, std::string triple, std::string proc,
          std::string features, std::vector<std::string> flags,
          bool enable_fp_fusion, bool isObject, bool canonicalizeGEP,
-         bool sched4reg) -> py::object {
+         bool sched4reg, bool disableLLVMOpt) -> py::object {
         std::string obj;
         {
           // when allow_threads goes out of scope, gil will be released
@@ -814,9 +821,9 @@ void init_triton_llvm(py::module_ &m) {
                 "failed to parse IR: " + error.getMessage() +
                 "lineno: " + std::to_string(error.getLineNo()));
           }
-          obj =
-              translateLLVMIRToASM(*module, triple, proc, features, flags,
-                                   enable_fp_fusion, isObject, canonicalizeGEP);
+          obj = translateLLVMIRToASM(*module, triple, proc, features, flags,
+                                     enable_fp_fusion, isObject,
+                                     canonicalizeGEP, disableLLVMOpt);
         }
         if (isObject)
           return py::object(py::bytes(obj.c_str(), obj.size()));
@@ -826,7 +833,7 @@ void init_triton_llvm(py::module_ &m) {
       py::arg("llvm_ir"), py::arg("triple"), py::arg("proc"),
       py::arg("features"), py::arg("flags"), py::arg("enable_fp_fusion"),
       py::arg("is_object"), py::arg("canonicalize_gep"),
-      py::arg("sched4reg") = false);
+      py::arg("sched4reg") = false, py::arg("disable_llvm_opt") = false);
 
   m.def("translate_to_mir",
         [](std::string llvmIR, std::string triple, std::string proc,

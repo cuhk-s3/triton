@@ -53,7 +53,6 @@ class ASTSource:
 
     def __init__(self, fn, signature, constexprs=None, attrs=None) -> None:
         self.fn = fn
-        self.pipeline = fn._pipeline
         self.language = Language.TRITON
         self.ext = "ttir"
         self.name = fn.__name__
@@ -74,8 +73,6 @@ class ASTSource:
         get_key = lambda x: x.cache_key if hasattr(x, 'cache_key') else str(x)
         constants_key = '-'.join([get_key(v) for k, v in sorted(self.constants.items())])
         key = f"{self.fn.cache_key}-{str(self.attrs)}-{sorted_sig}-{constants_key}"
-        if self.pipeline:
-            key += f"-pipeline-{sorted(self.pipeline.items())}"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
     def make_ir(self, target: GPUTarget, options, codegen_fns, module_map, context):
@@ -305,8 +302,8 @@ def compile(src, target=None, options=None, _env_vars=None):
     metadata["triton_version"] = __version__
     # run compilation pipeline  and populate metadata
     stages = dict()
-    if not ir_source and src.pipeline:
-        backend.add_stages(stages, options, src.language, pipeline=src.pipeline)
+    if not ir_source and src.fn._dials:
+        backend.add_stages(stages, options, src.language, dials=src.fn._dials)
     else:
         backend.add_stages(stages, options, src.language)
     first_stage = list(stages.keys()).index(src.ext)

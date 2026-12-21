@@ -105,11 +105,8 @@ def test_nvidia_register_pressure_scheduler_hook(link_hip_first, fresh_triton_ca
         # HIP linking resets LLVM command-line options.
         _compile_empty_hip_kernel("gfx942", 64)
 
-    default_options = backend.parse_options({"ptx_version": 80, "sched4reg": False})
-    pressure_options = backend.parse_options({"ptx_version": 80, "sched4reg": True})
-
-    assert default_options.hash() != pressure_options.hash()
-    assert backend.make_ptx(source, {}, default_options, 90) != backend.make_ptx(source, {}, pressure_options, 90)
+    options = backend.parse_options({"ptx_version": 80})
+    assert backend.make_ptx(source, {}, options, 90) != backend.make_ptx(source, {}, options, 90, sched4reg=True)
 
 
 @pytest.mark.skipif(is_hip(), reason="NVPTX code generation is unavailable on AMD")
@@ -117,8 +114,8 @@ def test_nvidia_register_pressure_scheduler_concurrent():
     backend, source = _register_pressure_scheduler_kernel()
 
     def emit(pressure_sensitive):
-        options = backend.parse_options({"ptx_version": 80, "sched4reg": pressure_sensitive})
-        return backend.make_ptx(source, {}, options, 90)
+        options = backend.parse_options({"ptx_version": 80})
+        return backend.make_ptx(source, {}, options, 90, sched4reg=pressure_sensitive)
 
     expected = {False: emit(False), True: emit(True)}
     assert expected[False] != expected[True]
@@ -624,42 +621,30 @@ def test_nvidia_tool(fresh_knobs, tmp_path, monkeypatch):
     default_ptxas = triton_root / "backends/nvidia/bin/ptxas"
 
     assert Path(fresh_knobs.nvidia.ptxas.path).resolve() == default_ptxas.resolve()
-    assert fresh_knobs.nvidia.ptxas_options is None
 
     tmp_ptxas = tmp_path / "ptxas-special"
     shutil.copy(default_ptxas, tmp_ptxas)
     monkeypatch.setenv("TRITON_PTXAS_PATH", str(tmp_ptxas))
-    monkeypatch.setenv("PTXAS_OPTIONS", "--verbose")
     assert Path(fresh_knobs.nvidia.ptxas.path).resolve() == tmp_ptxas.resolve()
-    assert fresh_knobs.nvidia.ptxas_options == "--verbose"
 
     # Don't prop so that the `del` is correctly tested
     fresh_knobs.propagate_env = False
     fresh_knobs.nvidia.ptxas = str(default_ptxas)
-    fresh_knobs.nvidia.ptxas_options = "--device-debug"
     fresh_knobs.propagate_env = True
     assert Path(fresh_knobs.nvidia.ptxas.path).resolve() == default_ptxas.resolve()
-    assert fresh_knobs.nvidia.ptxas_options == "--device-debug"
 
     del fresh_knobs.nvidia.ptxas
-    del fresh_knobs.nvidia.ptxas_options
     assert Path(fresh_knobs.nvidia.ptxas.path).resolve() == tmp_ptxas.resolve()
-    assert fresh_knobs.nvidia.ptxas_options == "--verbose"
 
     # Triple check scope works
     with fresh_knobs.nvidia.scope():
         fresh_knobs.nvidia.ptxas = str(default_ptxas)
-        fresh_knobs.nvidia.ptxas_options = "--device-debug"
         assert Path(fresh_knobs.nvidia.ptxas.path).resolve() == default_ptxas.resolve()
-        assert fresh_knobs.nvidia.ptxas_options == "--device-debug"
 
     assert Path(fresh_knobs.nvidia.ptxas.path).resolve() == tmp_ptxas.resolve()
-    assert fresh_knobs.nvidia.ptxas_options == "--verbose"
 
     monkeypatch.delenv("TRITON_PTXAS_PATH")
-    monkeypatch.delenv("PTXAS_OPTIONS")
     assert Path(fresh_knobs.nvidia.ptxas.path).resolve() == default_ptxas.resolve()
-    assert fresh_knobs.nvidia.ptxas_options is None
 
 
 def test_opt_bool(fresh_knobs_including_libraries, monkeypatch):

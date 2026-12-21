@@ -87,9 +87,10 @@ def get_ptx_version_from_options(options, arch: int):
     return ptx_version
 
 
-def get_llvm_flags():
+def get_llvm_flags(disable_llvm_opt=False):
     """LLVM command line flags used throughout NVIDIA LLVM lowering."""
-    return ["nvptx-mad-wide-opt", "nvptx-short-ptr"]
+    extra = disable_llvm_opt.split(",") if isinstance(disable_llvm_opt, str) else []
+    return ["nvptx-mad-wide-opt", "nvptx-short-ptr", *extra]
 
 
 @functools.lru_cache()
@@ -128,10 +129,8 @@ class CUDAOptions:
     # maximum number of 32-bit registers used by one thread.
     maxnreg: Optional[int] = None
     ptx_version: int = None
-    ptx_options: Optional[str] = knobs.nvidia.ptxas_options
     ir_override: Optional[str] = None  # filename of a user-defined IR (*.{ttir|ttgir|llir|ptx})
     enable_fp_fusion: bool = False
-    sched4reg: bool = False
     enable_reflect_ftz: bool = True  # ftz in libdevice
     launch_cooperative_grid: bool = False
     launch_pdl: bool = False
@@ -215,7 +214,14 @@ class CUDABackend(BaseBackend):
         super().__init__(target)
         self.binary_ext = "cubin"
 
+    _dial_types = {
+        "pipeline": dict, "ptx_options": str, "disable_llvm_opt": (bool, str), "disable_ptxas_opt": bool, "sched4reg":
+        bool
+    }
+
     def parse_options(self, opts) -> Any:
+        if "dials" in opts or self._dial_types.keys() & opts.keys():
+            raise TypeError("Pass compiler dials only via @jit(dials=...)")
         # Enable debug mode for ConSan, so device-side assertions are not optimized out
         if any(is_enabled(opts, mode) for mode in ["consan", "iisan"]):
             opts["debug"] = True
@@ -480,7 +486,7 @@ class CUDABackend(BaseBackend):
             pm.add("enable-line-info")
 
     @staticmethod
-    def make_llir(src, metadata, options, capability, pipeline: dict[str, str], arch):
+    def make_llir(src, metadata, options, capability, pipeline: dict[str, str], arch, disable_llvm_opt=False):
         mod = src
         # TritonGPU -> LLVM-IR (MLIR)
         pm = PassManager(context=mod.context)
@@ -532,7 +538,7 @@ class CUDABackend(BaseBackend):
         proc = sm_arch_from_capability(cap_llvm)
         features = get_features(options, cap_llvm)
         triple = 'nvptx64-nvidia-cuda'
-        flags = get_llvm_flags()
+        flags = get_llvm_flags(disable_llvm_opt)
         llvm.attach_datalayout(llvm_mod, triple, proc, features, flags)
         if options.enable_reflect_ftz:
             nvidia.set_nvvm_reflect_ftz(llvm_mod)
@@ -548,6 +554,7 @@ class CUDABackend(BaseBackend):
             # Same LLVM flags as make_ptx: compilations sharing a process only
             # run in parallel while their flag sets are identical.
             flags=flags,
+            disable_llvm_opt=disable_llvm_opt is True,
             disable_slp_vectorizer=capability == 80,
             expand_masked_div_rem=True,
         )
@@ -572,7 +579,7 @@ class CUDABackend(BaseBackend):
         del context
         return ret
 
-    def make_ptx(self, src, metadata, opt, capability):
+    def make_ptx(self, src, metadata, opt, capability, disable_llvm_opt=False, sched4reg=False):
         ptx_version = get_ptx_version_from_options(opt, self.target.arch)
 
         triple = 'nvptx64-nvidia-cuda'
@@ -584,10 +591,10 @@ class CUDABackend(BaseBackend):
 
         proc = sm_arch_from_capability(cap_llvm)
         features = get_features(opt, cap_llvm)
-        flags = get_llvm_flags()
+        flags = get_llvm_flags(disable_llvm_opt)
         canonicalize_gep = is_enabled(opt, "fpsan")
         ret = llvm.translate_to_asm(src, triple, proc, features, flags, opt.enable_fp_fusion, False, canonicalize_gep,
-                                    sched4reg=opt.sched4reg)
+                                    sched4reg=sched4reg, disable_llvm_opt=disable_llvm_opt is True)
         # Find kernel names (there should only be one)
         names = re.findall(r".visible .entry ([a-zA-Z_][a-zA-Z0-9_]*)", ret)
         assert len(names) == 1
@@ -606,7 +613,7 @@ class CUDABackend(BaseBackend):
             print(ret)
         return ret
 
-    def make_cubin(self, src, metadata, opt, capability):
+    def make_cubin(self, src, metadata, opt, capability, ptx_options="", disable_ptxas_opt=False):
         ptxas = get_ptxas(self.target.arch).path
         with tempfile.NamedTemporaryFile(delete=False, mode='w', suffix='.ptx') as fsrc, \
             tempfile.NamedTemporaryFile(delete=False, mode='r', suffix='.log') as flog:
@@ -618,7 +625,7 @@ class CUDABackend(BaseBackend):
             if knobs.compilation.disable_line_info:
                 # This option is ignored if used without -lineinfo
                 debug_info += ["-lineinfo", "-suppress-debug-info"]
-            elif knobs.nvidia.disable_ptxas_opt:
+            elif disable_ptxas_opt:
                 # Synthesize complete debug info
                 debug_info += ["-g"]
             else:
@@ -629,14 +636,14 @@ class CUDABackend(BaseBackend):
             arch = sm_arch_from_capability(capability)
 
             # Disable ptxas optimizations if requested
-            disable_opt = ['--opt-level', '0'] if knobs.nvidia.disable_ptxas_opt else []
+            disable_opt = ['--opt-level', '0'] if disable_ptxas_opt else []
 
             # Accept more ptxas options if provided
-            ptx_extra_options = opt.ptx_options.split(" ") if opt.ptx_options else []
+            ptx_extra_options = ptx_options.split(" ") if ptx_options else []
 
             # -Ofc mid miscompiles some large ConSan kernels into invalid global
             # accesses; -O1 keeps compile time reasonable without that ptxas bug.
-            if (not knobs.nvidia.disable_ptxas_opt and any(is_enabled(opt, mode) for mode in ["consan", "fpsan"])):
+            if (not disable_ptxas_opt and any(is_enabled(opt, mode) for mode in ["consan", "fpsan"])):
                 ptx_extra_options += ["--opt-level", "1"]
 
             # Add --regAllocOptLevel=2 to work around ptxas 13.x bug
@@ -690,9 +697,18 @@ please share the reproducer above with Triton project.
                 os.remove(fbin)
         return cubin
 
-    def add_stages(self, stages, options, language, *, pipeline=None):
+    def add_stages(self, stages, options, language, *, dials=None):
         capability = self._parse_arch(options.arch)
-        pipeline = pipeline or {}
+        dials = dials or {}
+        for key, value in dials.items():
+            if key not in self._dial_types or not isinstance(value, self._dial_types[key]):
+                raise TypeError(f"Invalid CUDA dial {key}={value!r}")
+        pipeline = dials.get("pipeline", {})
+        allowed = {"ttir", "ttgir", "llir"} if language == Language.TRITON else {"gluon", "llir"}
+        for stage, text in pipeline.items():
+            if stage not in allowed or not isinstance(text, str):
+                raise ValueError(f"Invalid pipeline for {stage}")
+        disable_llvm_opt = dials.get("disable_llvm_opt", False)
         if language == Language.TRITON:
             stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options, capability, pipeline)
             stages["ttgir"] = lambda src, metadata: self.make_ttgir(src, metadata, options, capability, pipeline)
@@ -700,9 +716,12 @@ please share the reproducer above with Triton project.
             stages["glir"] = lambda src, metadata: src
             stages["ttgir"] = lambda src, metadata: self.gluon_to_ttgir(src, metadata, options, capability, pipeline)
         stages["llir"] = lambda src, metadata: self.make_llir(src, metadata, options, capability, pipeline, self.target.
-                                                              arch)
-        stages["ptx"] = lambda src, metadata: self.make_ptx(src, metadata, options, self.target.arch)
-        stages["cubin"] = lambda src, metadata: self.make_cubin(src, metadata, options, self.target.arch)
+                                                              arch, disable_llvm_opt)
+        stages["ptx"] = lambda src, metadata: self.make_ptx(src, metadata, options, self.target.arch, disable_llvm_opt,
+                                                            dials.get("sched4reg", False))
+        stages["cubin"] = lambda src, metadata: self.make_cubin(src, metadata, options, self.target.arch,
+                                                                dials.get("ptx_options", ""),
+                                                                dials.get("disable_ptxas_opt", False))
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, capability)
 

@@ -76,7 +76,7 @@ def jit(
     do_not_specialize_on_alignment: Optional[Iterable[int | str]] = None,
     debug: Optional[bool] = None,
     noinline: Optional[bool] = None,
-    pipeline: dict[str, str] | None = None,
+    dials: dict[str, object] | None = None,
 ) -> Callable[[T], GluonJITFunction[T]]:
     ...
 
@@ -91,7 +91,7 @@ def jit(
     do_not_specialize_on_alignment: Optional[Iterable[int | str]] = None,
     debug: Optional[bool] = None,
     noinline: Optional[bool] = None,
-    pipeline: dict[str, str] | None = None,
+    dials: dict[str, object] | None = None,
 ) -> Union[GluonJITFunction[T], Callable[[T], JITFunction[T]]]:
     """
     Decorator for JIT-compiling a function using the Triton compiler.
@@ -109,8 +109,7 @@ def jit(
 
     :param fn: the function to be jit-compiled
     :type fn: Callable
-    :param pipeline: Compiler stage names mapped to replacement pass sequences.
-        Set this at decoration time. Supported stages depend on the backend.
+    :param dials: Backend compiler settings fixed at decoration time.
     """
 
     def decorator(fn: T) -> JITFunction[T]:
@@ -123,7 +122,7 @@ def jit(
             noinline=noinline,
             repr=repr,
             launch_metadata=launch_metadata,
-            pipeline=pipeline,
+            dials=dials,
         )
 
     if fn is not None:

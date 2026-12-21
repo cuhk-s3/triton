@@ -1,6 +1,9 @@
 # CUDA MLIR pass options
 
-Checked at `39deaa9441`. Locate each definition under `include/triton/Dialect/<dialect>/Transforms/Passes.td` in Triton, TritonGPU or Gluon. Confirm the actual stage and occurrence with get_default_pipeline and the installed build's `triton-opt --help`. Keep nested pipelines intact. Separate passes with commas and options with spaces, for example `triton-licm{hoist-loads=false}`.
+Supply stage text via decorator `dials={"pipeline": stages}`. LLVM and
+assembler controls are listed in [CUDA interfaces](interface-changes.md).
+
+Locate each definition under `include/triton/Dialect/<dialect>/Transforms/Passes.td` in Triton, TritonGPU or Gluon. Confirm the actual stage and occurrence with get_default_pipeline and the installed build's `triton-opt --help`. Keep nested pipelines intact. Separate passes with commas and options with spaces, for example `triton-licm{hoist-loads=false}`.
 
 ## Native options
 

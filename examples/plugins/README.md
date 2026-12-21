@@ -259,7 +259,7 @@ ttir = defaults["ttir"].replace(
 )
 
 
-@triton.jit(pipeline={"ttir": ttir})
+@triton.jit(dials={"pipeline": {"ttir": ttir}})
 def custom_kernel(BLOCK_SIZE: tl.constexpr):
     return
 
@@ -286,7 +286,7 @@ path = pathlib.Path("pipeline.json")
 path.write_text(json.dumps(defaults, indent=2))
 # Edit pipeline.json before loading it in the next launch.
 pipeline = json.loads(path.read_text())
-restored_kernel = triton.jit(pipeline=pipeline)(kernel.fn)
+restored_kernel = triton.jit(dials={"pipeline": pipeline})(kernel.fn)
 h = restored_kernel[(1,)](BLOCK_SIZE=1024)
 ```
 
