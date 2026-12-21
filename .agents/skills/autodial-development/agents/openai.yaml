@@ -1,0 +1,3 @@
+interface:
+  display_name: "AutoDial Development"
+  short_description: "Guide AutoDial CUDA development workflows"

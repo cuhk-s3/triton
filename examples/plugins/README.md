@@ -239,6 +239,10 @@ without needing any core compiler changes or rebuilding Triton.
 
 ## Example 3: Inserting a plugin pass into a CUDA pipeline
 
+Use [`$autodial-pipeline`](../../.agents/skills/autodial-pipeline/SKILL.md)
+to compare a plugin pipeline with the default. For changes to the compiler
+itself, see [`$autodial-development`](../../.agents/skills/autodial-development/SKILL.md).
+
 Use the kernel and plugin from Example 2. Replace its main block with
 the following code to insert the pass before loop unrolling. Export the
 defaults with the same target and compiler options used for the launch.
@@ -288,4 +292,4 @@ h = restored_kernel[(1,)](BLOCK_SIZE=1024)
 
 For Python callbacks that need direct access to the module, use the
 native stages hook in Example 2. It can also replace the PTX and cubin
-stages. See the [CUDA pipeline reference](../../docs/autodial/autodial.rst).
+stages. See the [CUDA pipeline guide](../../docs/autodial/autodial.rst).

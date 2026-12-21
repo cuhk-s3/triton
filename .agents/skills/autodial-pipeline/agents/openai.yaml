@@ -1,0 +1,3 @@
+interface:
+  display_name: "AutoDial Pipeline"
+  short_description: "Guide AutoDial CUDA pipeline workflows"
