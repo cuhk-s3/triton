@@ -12,6 +12,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
+#include "triton/Dialect/TritonGPU/IR/AutoDialLayout.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
@@ -702,6 +703,9 @@ canUseResultEncoding(Operation *op, Attribute targetEncoding) {
 }
 
 bool canBeRematerialized(Operation *op) {
+  // Do not undo a selected layout by rematerializing its producer.
+  if (op->getAttrOfType<ttg::BlockedEncodingAttr>(ttg::kAutoDialLayout))
+    return false;
   if (isa<LoadOp, StoreOp>(op))
     return !isExpensiveLoadOrStore(op);
   if (isa<AtomicOpInterface, DotOpInterface>(op))

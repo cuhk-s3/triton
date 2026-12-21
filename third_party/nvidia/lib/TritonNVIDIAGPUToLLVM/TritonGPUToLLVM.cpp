@@ -17,6 +17,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/TypeConverter.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/AutoDialLayout.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -107,6 +108,9 @@ private:
 void ConvertTritonGPUToLLVM::runOnOperation() {
   MLIRContext *context = &getContext();
   ModuleOp mod = getOperation();
+  mod.walk([](Operation *op) {
+    op->removeAttr(mlir::triton::gpu::kAutoDialLayout);
+  });
   TargetInfo targetInfo(computeCapability, ptxVersion);
 
   mlir::LowerToLLVMOptions option(context);

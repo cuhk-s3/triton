@@ -17,6 +17,7 @@
 #include "mlir/Transforms/RegionUtils.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/AutoDialLayout.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/TritonGPUInterfaces.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
@@ -250,6 +251,18 @@ void LayoutPropagation::initAnchorLayout() {
   }
 
   funcOp.walk([&](Operation *op) {
+    if (op->hasAttr(kAutoDialLayout) && op->getNumResults() &&
+        (isa<LoadOp, LocalLoadOp>(op) ||
+         (op->hasTrait<OpTrait::Elementwise>() && !op->getNumRegions() &&
+          isPure(op) && !hasEfficientLayout(op)))) {
+      if (auto layout =
+              op->getAttrOfType<BlockedEncodingAttr>(kAutoDialLayout)) {
+        for (Value result : op->getResults())
+          if (isa<RankedTensorType>(result.getType()))
+            layouts.insert({result, LayoutInfo(layout)});
+        return;
+      }
+    }
     if (isLayoutAnchor(op)) {
       for (auto result : op->getResults()) {
         addAnchor(result);
@@ -380,6 +393,14 @@ void LayoutPropagation::resolveConflicts() {
     LayoutInfo &info = it.second;
     if (info.encodings.size() <= 1)
       continue;
+    if (op) {
+      if (auto layout = op->getAttrOfType<BlockedEncodingAttr>(kAutoDialLayout);
+          layout && info.encodings.contains(layout)) {
+        info.encodings.clear();
+        info.encodings.insert(layout);
+        continue;
+      }
+    }
     // Hacky resolve, prefer block encoding.
     // TODO: add a proper heuristic.
     Attribute encoding = *info.encodings.begin();
@@ -1591,13 +1612,78 @@ public:
     ModuleOp m = getOperation();
 
     // 1. Propagate layout forward starting from "anchor" ops.
-    m.walk([](FuncOp funcOp) {
+    auto result = m.walk([](FuncOp funcOp) {
+      // Stores have no result to propagate. Choose their layout and the
+      // corresponding load layouts before seeding forward propagation,
+      // including on repeated runs.
+      SmallVector<Operation *> accesses;
+      auto status = funcOp.walk([&](Operation *op) -> WalkResult {
+        if (!op->hasAttr(kAutoDialLayout))
+          return WalkResult::advance();
+        if (auto alloc = dyn_cast<LocalAllocOp>(op)) {
+          auto type = alloc.getType();
+          auto requested = getAutoDialLayout<SwizzledSharedEncodingAttr>(op);
+          if (requested && requested == type.getEncoding())
+            return WalkResult::advance();
+          auto old =
+              dyn_cast_or_null<SwizzledSharedEncodingAttr>(type.getEncoding());
+          // Views, async users and already placed buffers may impose other
+          // contracts.
+          if (!old || !requested ||
+              old.getCGALayout() != requested.getCGALayout() ||
+              old.getOrder() != requested.getOrder() ||
+              old.getVec() != requested.getVec() ||
+              type.getShape() != type.getAllocShape() || type.getRank() < 2 ||
+              alloc->hasAttr("allocation.offset") || !requested.getVec() ||
+              !llvm::isPowerOf2_64(requested.getPerPhase()) ||
+              !llvm::isPowerOf2_64(requested.getMaxPhase()) ||
+              requested.getMaxPhase() >
+                  getShapePerCTA(type)[requested.getOrder()[0]] /
+                      requested.getVec() ||
+              !llvm::all_of(alloc->getUsers(), [](Operation *op) {
+                return isa<LocalLoadOp, LocalStoreOp, LocalDeallocOp>(op);
+              })) {
+            op->emitOpError("incompatible AutoDial shared layout or users");
+            return WalkResult::interrupt();
+          }
+          alloc.getResult().setType(
+              MemDescType::get(type.getShape(), type.getElementType(),
+                               requested, type.getMemorySpace(),
+                               type.getMutableMemory(), type.getAllocShape()));
+        } else if (isa<LoadOp, StoreOp, LocalLoadOp, LocalStoreOp>(op) ||
+                   (op->hasTrait<OpTrait::Elementwise>() && isPure(op) &&
+                    !op->getNumRegions())) {
+          if (!op->getAttrOfType<BlockedEncodingAttr>(kAutoDialLayout))
+            return op->emitOpError("expected a blocked AutoDial layout");
+          if (isa<LoadOp, StoreOp, LocalLoadOp, LocalStoreOp>(op))
+            accesses.push_back(op);
+        }
+        return WalkResult::advance();
+      });
+      if (status.wasInterrupted())
+        return WalkResult::interrupt();
+      for (auto *op : accesses) {
+        auto type = dyn_cast<RankedTensorType>(
+            op->getNumResults() ? op->getResult(0).getType()
+                                : op->getOperand(0).getType());
+        if (!type) {
+          op->emitOpError("AutoDial layout requires a tensor access");
+          return WalkResult::interrupt();
+        }
+        auto layout = getAutoDialLayout<BlockedEncodingAttr>(op);
+        if (layout != type.getEncoding())
+          convertDistributedOpEncoding(layout, op);
+      }
+
       LayoutPropagation layoutPropagation(funcOp);
       layoutPropagation.initAnchorLayout();
       layoutPropagation.propagateLayout();
       layoutPropagation.resolveConflicts();
       layoutPropagation.rewrite();
+      return WalkResult::advance();
     });
+    if (result.wasInterrupted())
+      return signalPassFailure();
 
     LLVM_DEBUG({
       DBGS() << "Module after propagating layouts forward:\n";
@@ -1648,6 +1734,31 @@ public:
     if (applyPatternsGreedily(m, std::move(scfCleanup)).failed()) {
       LLVM_DEBUG(DBGS() << "scf cleanup did not converge\n");
     }
+
+    // Check surviving assignments after native propagation and cleanup.
+    auto checked = m.walk([](Operation *op) -> WalkResult {
+      auto layout = op->getAttrOfType<BlockedEncodingAttr>(kAutoDialLayout);
+      if (!layout)
+        return WalkResult::advance();
+      if (isa<StoreOp, LocalStoreOp>(op)) {
+        auto type = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+        if (!type || type.getEncoding() != layout)
+          return op->emitOpError("cannot apply AutoDial store layout ")
+                 << layout;
+      } else if (isa<LoadOp, LocalLoadOp>(op) ||
+                 (op->hasTrait<OpTrait::Elementwise>() && isPure(op) &&
+                  !op->getNumRegions())) {
+        for (Type result : op->getResultTypes()) {
+          auto type = dyn_cast<RankedTensorType>(result);
+          if (!type || type.getEncoding() != layout)
+            return op->emitOpError("cannot apply AutoDial result layout ")
+                   << layout;
+        }
+      }
+      return WalkResult::advance();
+    });
+    if (checked.wasInterrupted())
+      return signalPassFailure();
 
     LLVM_DEBUG({
       DBGS() << "Module after final cleanups:\n";

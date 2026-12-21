@@ -5,6 +5,7 @@
 #include "mlir/Support/LLVM.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
+#include "triton/Dialect/TritonGPU/IR/AutoDialLayout.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/CoalesceUtils.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
@@ -83,16 +84,23 @@ struct CoalescePass : public impl::TritonGPUCoalesceBase<CoalescePass> {
     // the pointers should have for best memory coalescing
     llvm::MapVector<Operation *, Attribute> layoutMap;
     int threadsPerWarp = TritonGPUDialect::getThreadsPerWarp(moduleOp);
-    moduleOp.walk([&](Operation *curr) {
+    auto status = moduleOp.walk([&](Operation *curr) -> WalkResult {
       Value ptr = getMemAccessPtr(curr);
       if (!ptr)
-        return;
+        return WalkResult::advance();
       // We only convert `tensor<tt.ptr<>>` load/store
       bool isPtrTensor = false;
       if (auto tensorType = dyn_cast<RankedTensorType>(ptr.getType()))
         isPtrTensor = isa<PointerType>(tensorType.getElementType());
       if (!isPtrTensor)
-        return;
+        return WalkResult::advance();
+      if (isa<LoadOp, StoreOp>(curr) && curr->hasAttr(kAutoDialLayout)) {
+        if (auto layout = getAutoDialLayout<BlockedEncodingAttr>(curr)) {
+          layoutMap[curr] = layout;
+          return WalkResult::advance();
+        }
+        return curr->emitOpError("expected a blocked AutoDial layout");
+      }
       int numWarps = lookupNumWarps(curr);
 
       auto tensorType = cast<RankedTensorType>(ptr.getType());
@@ -102,7 +110,10 @@ struct CoalescePass : public impl::TritonGPUCoalesceBase<CoalescePass> {
           buildCoalescedEncoding(axisInfoAnalysis, curr, numWarps,
                                  threadsPerWarp, cgaLayout, shapePerCTA);
       layoutMap[curr] = layout;
+      return WalkResult::advance();
     });
+    if (status.wasInterrupted())
+      return signalPassFailure();
 
     // Also pick a layout for descriptor load/store ops.
     pickDescriptorLoadStoreLayout(moduleOp, layoutMap);

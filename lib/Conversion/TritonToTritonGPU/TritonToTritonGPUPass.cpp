@@ -7,6 +7,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/Triton/Transforms/FunctionTypeConversion.h"
+#include "triton/Dialect/TritonGPU/IR/AutoDialLayout.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
@@ -202,27 +203,37 @@ struct TritonDotPattern : public OpConversionPattern<triton::DotOp> {
     int threadsPerWarp = typeConverter->getThreadsPerWarp();
     int numCTAs = typeConverter->getNumCTAs();
     auto rank = origShape.size();
-    SmallVector<unsigned> retSizePerThread(rank, 1);
-    auto numElements = product<int64_t>(origShape);
-    if (numElements / (numWarps * threadsPerWarp) >= 4) {
-      retSizePerThread[rank - 1] = 2;
-      retSizePerThread[rank - 2] = 2;
-    }
-    if (numElements / (numWarps * threadsPerWarp) >= 16) {
-      retSizePerThread[rank - 1] = 4;
-      retSizePerThread[rank - 2] = 4;
-    }
-    retSizePerThread[rank - 1] = std::min(
-        retSizePerThread[rank - 1], static_cast<unsigned>(origShape[rank - 1]));
-    retSizePerThread[rank - 2] = std::min(
-        retSizePerThread[rank - 2], static_cast<unsigned>(origShape[rank - 2]));
+    auto dEncoding =
+        triton::gpu::getAutoDialLayout<triton::gpu::BlockedEncodingAttr>(op);
+    if (!dEncoding && op->hasAttr(triton::gpu::kAutoDialLayout) &&
+        !op->getAttrOfType<triton::gpu::NvidiaMmaEncodingAttr>(
+            triton::gpu::kAutoDialLayout))
+      return op.emitOpError("expected a blocked or MMA AutoDial layout");
+    if (!dEncoding) {
+      SmallVector<unsigned> retSizePerThread(rank, 1);
+      auto numElements = product<int64_t>(origShape);
+      if (numElements / (numWarps * threadsPerWarp) >= 4) {
+        retSizePerThread[rank - 1] = 2;
+        retSizePerThread[rank - 2] = 2;
+      }
+      if (numElements / (numWarps * threadsPerWarp) >= 16) {
+        retSizePerThread[rank - 1] = 4;
+        retSizePerThread[rank - 2] = 4;
+      }
+      retSizePerThread[rank - 1] =
+          std::min(retSizePerThread[rank - 1],
+                   static_cast<unsigned>(origShape[rank - 1]));
+      retSizePerThread[rank - 2] =
+          std::min(retSizePerThread[rank - 2],
+                   static_cast<unsigned>(origShape[rank - 2]));
 
-    SmallVector<unsigned> retOrder(rank);
-    for (unsigned i = 0; i < rank; ++i)
-      retOrder[i] = rank - 1 - i;
-    Attribute dEncoding = triton::gpu::BlockedEncodingAttr::get(
-        getContext(), origShape, retSizePerThread, retOrder, numWarps,
-        threadsPerWarp, numCTAs);
+      SmallVector<unsigned> retOrder(rank);
+      for (unsigned i = 0; i < rank; ++i)
+        retOrder[i] = rank - 1 - i;
+      dEncoding = triton::gpu::BlockedEncodingAttr::get(
+          getContext(), origShape, retSizePerThread, retOrder, numWarps,
+          threadsPerWarp, numCTAs);
+    }
     RankedTensorType retType = origType.cloneWithEncoding(dEncoding);
     // a & b must be of smem layout
     auto aType = cast<RankedTensorType>(adaptor.getA().getType());

@@ -92,3 +92,53 @@ Append a module pass to the default TTIR sequence to run CSE.
 Check that the script preserves the kernel's intended behavior before
 comparing performance. For more examples, see the plugin guide in
 ``examples/plugins/README.md``.
+
+Preferred layouts
+-----------------
+
+Insert an ``autodial-transform`` immediately before a layout decision in
+the exported pipeline. Match the target with ``transform.collect_matching``.
+Use ``transform.split_handle`` to select an individual occurrence if needed.
+For example, annotate the matched loads of a two-dimensional tile using
+four warps.
+
+.. code-block:: mlir
+
+   %preferred = transform.param.constant #ttg.blocked<{
+       sizePerThread = [1, 2], threadsPerWarp = [2, 16],
+       warpsPerCTA = [4, 1], order = [1, 0]
+   }> -> !transform.any_param
+   transform.annotate %loads "ttg.autodial_layout" = %preferred
+       : !transform.any_op, !transform.any_param
+   transform.print %loads : !transform.any_op
+
+Annotation leaves the tensor types unchanged. Passes use a requested
+blocked encoding directly. The consuming pass or IR verifier may report
+an invalid layout later. MMA and shared memory keep their compatibility
+checks. An incompatible assignment fails the pass. The attribute stays on the operation across
+repeated decisions. A later annotation on the same operation overwrites
+the previous preference. The preference expires when the operation is
+eliminated. The CUDA backend strips remaining preferences before LLVM conversion.
+
+* Before ``convert-triton-to-tritongpu``, annotate ``tt.dot`` to select the
+  initial blocked accumulator layout. The dot operands follow that parent.
+* Before ``tritongpu-coalesce``, annotate tensor loads and stores with a
+  blocked encoding matching the rank, thread count, warps and CTA layout.
+  Gluon also uses these preferences when inferring coalesced encodings.
+  Gluon uses the requested layout as an ordinary inference seed. Native
+  propagation may insert conversions where legal. The pass fails if native
+  constraints conflict or a requested layout cannot be applied.
+* Before ``tritongpu-accelerate-matmul``, annotate a dot with a compatible
+  rank-two MMA v2 encoding. This can change warp distribution when the
+  backend selects MMA v2. It cannot select a different instruction family.
+* Each ``tritongpu-remove-layout-conversions`` considers blocked preferences
+  for global and local tensor accesses and pure elementwise operations.
+  For a direct ``ttg.local_alloc``, use a swizzled shared encoding with the
+  same order, vector width and CTA distribution before allocation offsets
+  are assigned. Views and asynchronous users prevent this change.
+
+Inspect both the attribute and the actual tensor types in TTGIR.
+Enable ``MLIR_ENABLE_DIAGNOSTICS=remarks`` and force recompilation with
+``TRITON_ALWAYS_COMPILE=1`` to inspect requested layouts at decision points.
+The AutoDial pipeline skill includes runnable examples. Verify numerical
+results and emitted code before evaluating performance.

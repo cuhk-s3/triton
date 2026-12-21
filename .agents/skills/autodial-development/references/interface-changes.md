@@ -39,6 +39,17 @@ ends before native LLVM optimization. For `knobs.runtime.add_stages_inspection_h
 wrap the original `stages[key](src, metadata)` to preserve bound settings.
 Include callback changes in the hook cache key.
 
+Migrate experimental `transform.triton.replace` and `transform.triton.assign_layout`
+scripts to native `transform.annotate` with `ttg.autodial_layout`. The persistent
+preference takes effect at compatible native decisions. Keep Coalesce and
+layout cleanup in the pipeline. Recheck transpose, addition and matmul,
+including incompatible preferences and repeated layout propagation.
+Layout decisions now read the attribute before inferring an encoding.
+Gluon uses ordinary seeds and layout propagation can insert legal conversions.
+Incompatible MMA and shared memory assignments now fail instead of falling
+back. Recheck scripts that relied on automatic fallback. Unannotated
+pipelines retain their defaults.
+
 ## Compilation and cache identity
 
 - AST compilation passes the decorated function's `_dials` to `add_stages`. IR file inputs use defaults.

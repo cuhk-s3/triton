@@ -4,6 +4,7 @@
 #include "triton/Dialect/Gluon/Transforms/InferLayoutUtils.h"
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
+#include "triton/Dialect/TritonGPU/IR/AutoDialLayout.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/CoalesceUtils.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
@@ -52,34 +53,41 @@ LogicalResult inferCoalescedLayout(ModuleOp &mod) {
     // infer coalesced encoding for ptrs
     //
     llvm::SmallVector<std::pair<Value, Attribute>> seedEncodings;
-    func.walk([&](Operation *curr) {
+    auto status = func.walk([&](Operation *curr) -> WalkResult {
       Value ptr = getMemAccessPtr(curr);
       if (!ptr)
-        return;
+        return WalkResult::advance();
       // We only convert `tensor<tt.ptr<>>` load/store
       bool isPtrTensor = false;
       if (auto tensorType = dyn_cast<RankedTensorType>(ptr.getType()))
         isPtrTensor = isa<PointerType>(tensorType.getElementType());
       if (!isPtrTensor)
-        return;
+        return WalkResult::advance();
       // we only consider those with coalesced encoding
       if (!isCoalescedEncodingTensorType(ptr.getType()))
-        return;
+        return WalkResult::advance();
 
-      // build a coalesced encoding
-      int numWarps = ttg::lookupNumWarps(curr);
-      int numCTAs = ttg::lookupNumCTAs(curr);
-      auto tensorType = cast<RankedTensorType>(ptr.getType());
-      auto cgaLayout = getDefaultCGALayout(tensorType, numCTAs);
-      auto shapePerCTA = ttg::getShapePerCTA(cgaLayout.getCTASplitNum(),
-                                             tensorType.getShape());
-      auto layout =
-          ttg::buildCoalescedEncoding(axisInfoAnalysis, curr, numWarps,
-                                      threadsPerWarp, cgaLayout, shapePerCTA);
-      // set seed value
+      auto layout = ttg::getAutoDialLayout<ttg::BlockedEncodingAttr>(curr);
+      if (!layout && curr->hasAttr(ttg::kAutoDialLayout))
+        return curr->emitOpError("expected a blocked AutoDial layout");
+      if (!layout) {
+        int numWarps = ttg::lookupNumWarps(curr);
+        int numCTAs = ttg::lookupNumCTAs(curr);
+        auto tensorType = cast<RankedTensorType>(ptr.getType());
+        auto cgaLayout = getDefaultCGALayout(tensorType, numCTAs);
+        auto shapePerCTA = ttg::getShapePerCTA(cgaLayout.getCTASplitNum(),
+                                               tensorType.getShape());
+        layout =
+            ttg::buildCoalescedEncoding(axisInfoAnalysis, curr, numWarps,
+                                        threadsPerWarp, cgaLayout, shapePerCTA);
+      }
       for (auto value : curr->getOperands())
-        seedEncodings.push_back({value, layout});
+        if (isCoalescedEncodingTensorType(value.getType()))
+          seedEncodings.push_back({value, layout});
+      return WalkResult::advance();
     });
+    if (status.wasInterrupted())
+      return failure();
 
     // 2. propagate Coalesced Layout forward/backward
     //

@@ -31,3 +31,14 @@ These switches expose previously fixed pass behavior. Boolean options default to
 ## Evaluation
 
 All entries are manual only. Native options aim to preserve semantics but can alter generated code. Transform scripts can change numerical behavior depending on the script and payload. Verify results before timing. Suggested trials are unmeasured. Keep target-specific policies unchanged.
+
+## Preferred layouts
+
+`ttg.autodial_layout` is an optional operation attribute defined by the TritonGPU AutoDialLayout helper. Use native Transform annotation in `autodial-transform`. No new pass option or JIT key is required. Manual only, absent by default. Each decision uses its assigned encoding when present and infers a default otherwise. Native propagation can insert conversions. Unsatisfiable assignments fail the pass. Check floating-point results and generated code.
+
+| Decision | Attribute type and applicability | Suggested trial |
+| --- | --- | --- |
+| TritonDotPattern | Blocked accumulator in TTIR conversion | Change per-thread tile |
+| buildCoalescedEncoding | Blocked load/store in Triton or Gluon coalescing | Vary order at fixed warp count |
+| createMMAEncodingForDot | Compatible rank-two MMA v2 dot | Redistribute warps at fixed instruction shape |
+| LayoutPropagation and memory preferences | Blocked accesses and pure elementwise ops, compatible swizzled shared direct allocations | Compare repeated propagation and final conversions |

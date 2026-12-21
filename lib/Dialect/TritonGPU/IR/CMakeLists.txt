@@ -1,5 +1,6 @@
 add_triton_library(TritonGPUIR
   Dialect.cpp
+  AutoDialLayout.cpp
   LinearLayoutConversions.cpp
   Ops.cpp
   Partitioning.cpp

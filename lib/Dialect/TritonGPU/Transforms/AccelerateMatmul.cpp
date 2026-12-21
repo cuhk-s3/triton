@@ -14,6 +14,7 @@
 #include "triton/Dialect/Triton/IR/OpInterfaces.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
+#include "triton/Dialect/TritonGPU/IR/AutoDialLayout.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/Transforms/DecomposeScaledBlocked.h"
@@ -459,12 +460,27 @@ static MMAEncodingResult createMMAEncodingForDot(DotOpInterface dotOp,
   auto retShapePerCTA = getShapePerCTA(oldRetType);
   auto instrShape = mmaVersionToInstrShape(versionMajor, retShapePerCTA,
                                            oldAType.getElementType(), numWarps);
-  auto warpsPerTile = getWarpsPerTile(dotOp, retShapePerCTA, versionMajor,
-                                      numWarps, instrShape);
-
-  auto mmaEnc = NvidiaMmaEncodingAttr::get(oldRetType.getContext(),
-                                           versionMajor, versionMinor,
-                                           warpsPerTile, CGALayout, instrShape);
+  NvidiaMmaEncodingAttr mmaEnc;
+  if (isa<DotOp>(dotOp.getOperation()))
+    mmaEnc = getAutoDialLayout<NvidiaMmaEncodingAttr>(dotOp.getOperation());
+  if (mmaEnc) {
+    auto warps = mmaEnc.getWarpsPerCTA();
+    if (versionMajor != 2 || mmaEnc.getVersionMajor() != 2 ||
+        mmaEnc.getVersionMinor() != versionMinor ||
+        mmaEnc.getCGALayout() != CGALayout ||
+        mmaEnc.getInstrShape() != ArrayRef<unsigned>(instrShape) ||
+        retShapePerCTA.size() != 2 || warps.size() != 2 ||
+        !llvm::isPowerOf2_64(warps[0]) || !llvm::isPowerOf2_64(warps[1]) ||
+        int64_t(warps[0]) * warps[1] != numWarps ||
+        warps[0] > retShapePerCTA[0] / 16 || warps[1] > retShapePerCTA[1] / 8)
+      return {};
+  } else {
+    auto warpsPerTile = getWarpsPerTile(dotOp, retShapePerCTA, versionMajor,
+                                        numWarps, instrShape);
+    mmaEnc = NvidiaMmaEncodingAttr::get(oldRetType.getContext(), versionMajor,
+                                        versionMinor, warpsPerTile, CGALayout,
+                                        instrShape);
+  }
   auto newRetType = oldRetType.cloneWithEncoding(mmaEnc);
 
   auto oldAcc = dotOp->getOperand(2);
@@ -587,6 +603,7 @@ public:
                              dotOp.getMaxNumImpreciseAcc());
     }
 
+    copyAutoDialLayout(dotOp, newDot);
     rewriter.replaceOpWithNewOp<ConvertLayoutOp>(dotOp, dotOp.getType(),
                                                  newDot->getResult(0));
     return success();
@@ -666,7 +683,8 @@ public:
     auto CGALayout = getCGALayout(oldRetType.getEncoding());
 
     int versionMajor = getMMAVersionSafe(computeCapability, dotOp);
-    if (versionMajor != 5)
+    if (dotOp->getAttrOfType<NvidiaMmaEncodingAttr>(kAutoDialLayout) ||
+        versionMajor != 5)
       return failure();
     Location loc = dotOp.getLoc();
     // operands
@@ -716,6 +734,7 @@ public:
         rewriter, loc, tokType, a, b, acc, acc.getToken(), /*useD=*/vTrue,
         /*pred=*/vTrue);
     mma.setTwoCtas(useTwoCTAs);
+    copyAutoDialLayout(dotOp, mma);
 
     auto ld = triton::nvidia_gpu::TMEMLoadOp::create(
         rewriter, loc, newAccType, tokType, acc, /*dep=*/mma.getToken());
@@ -1125,6 +1144,17 @@ public:
         context, computeCapability, benefitMMAv5);
 
     if (applyPatternsGreedily(m, std::move(patterns)).failed())
+      return signalPassFailure();
+    // Pattern failure alone would silently leave the original dot in place.
+    auto status = m.walk([](DotOp dot) -> WalkResult {
+      auto requested =
+          dot->getAttrOfType<NvidiaMmaEncodingAttr>(kAutoDialLayout);
+      if (requested && dot.getType().getEncoding() != requested)
+        return dot.emitOpError("cannot apply AutoDial MMA layout ")
+               << requested;
+      return WalkResult::advance();
+    });
+    if (status.wasInterrupted())
       return signalPassFailure();
     // Now that we have picked the mma type, decompose dot that are not natively
     // supported.
