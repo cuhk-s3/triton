@@ -31,8 +31,10 @@ def inspect_stages_hook(self=None, stages=None, options=None, language=None, cap
     if all(arg is None for arg in (stages, options, language, capability)):
         return get_key(), get_hash()
 
-    def make_ttir_wrapper(mod, metadata, opt, capability):
-        mod = self.make_ttir(mod, metadata, opt, capability)
+    original_ttir = stages["ttir"]
+
+    def make_ttir_wrapper(mod, metadata):
+        mod = original_ttir(mod, metadata)
         pm = PassManager(context=mod.context)
         enable_debug(pm, mod.context)
         if num_warps != 4:
@@ -44,7 +46,7 @@ def inspect_stages_hook(self=None, stages=None, options=None, language=None, cap
             pm.run(mod.operation)
         return mod
 
-    stages["ttir"] = lambda src, metadata: make_ttir_wrapper(src, metadata, options, capability)
+    stages["ttir"] = make_ttir_wrapper
 
     return get_key(), get_hash()
 
@@ -55,8 +57,10 @@ def inspect_stages_hook_dialect(self=None, stages=None, options=None, language=N
     if all(arg is None for arg in (stages, options, language, capability)):
         return get_key(), get_hash()
 
-    def make_ttgir_wrapper(mod, metadata, opt, capability):
-        mod = self.make_ttgir(mod, metadata, opt, capability)
+    original_ttgir = stages["ttgir"]
+
+    def make_ttgir_wrapper(mod, metadata):
+        mod = original_ttgir(mod, metadata)
         pm = PassManager(context=mod.context)
         enable_debug(pm, mod.context)
         passes.plugin.add_plugingpu_conversion(pm)
@@ -65,6 +69,6 @@ def inspect_stages_hook_dialect(self=None, stages=None, options=None, language=N
             pm.run(mod.operation)
         return mod
 
-    stages["ttgir"] = lambda src, metadata: make_ttgir_wrapper(src, metadata, options, capability)
+    stages["ttgir"] = make_ttgir_wrapper
 
     return get_key(), get_hash()

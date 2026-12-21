@@ -6,7 +6,7 @@ from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
 from triton.runtime.errors import PTXASError
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import functools
 from typing import Any, Dict, Tuple, Optional
 from types import ModuleType
@@ -149,10 +149,8 @@ class CUDAOptions:
     instrumentation_mode: str = ""
     fpsan_homomorphic_casts: bool = False
     min_shared_mem: Optional[int] = None
-    pipeline: dict[str, str] = field(default_factory=dict, hash=False)
 
     def __post_init__(self):
-        object.__setattr__(self, "pipeline", dict(sorted(self.pipeline.items())))
         default_libdir = Path(__file__).parent / 'lib'
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
         if not extern_libs.get('libdevice', None):
@@ -287,9 +285,7 @@ class CUDABackend(BaseBackend):
 
     def get_default_pipeline(self, options=None, language=Language.TRITON) -> dict[str, str]:
         """Return editable MLIR pass sequences for this target, ignoring pipeline overrides."""
-        opts = dict(options or {})
-        opts.pop("pipeline", None)
-        opt = self.parse_options(opts)
+        opt = self.parse_options(dict(options or {}))
         capability = self._parse_arch(opt.arch)
         with Context() as context:
             self.load_dialects(context)
@@ -307,7 +303,7 @@ class CUDABackend(BaseBackend):
                 self._build_gluon_pipeline(pm, opt)
                 pipeline["gluon"] = str(pm)
             pm = PassManager(context=context)
-            self._build_llir_pipeline(pm, opt, capability, context)
+            self._build_llir_pipeline(pm, opt, capability, context, self.target.arch)
             pipeline["llir"] = str(pm)
             # PassManager.add expects the body of the outer any(...) operation anchor.
             return {stage: text[4:-1] for stage, text in pipeline.items()}
@@ -320,11 +316,11 @@ class CUDABackend(BaseBackend):
         pm.add("canonicalize,triton-combine,triton-reorder-broadcast,cse,symbol-dce,triton-loop-unroll")
 
     @staticmethod
-    def make_ttir(mod, metadata, opt, capability):
+    def make_ttir(mod, metadata, opt, capability, pipeline: dict[str, str]):
         pm = PassManager(context=mod.context)
         enable_debug(pm, mod.context)
-        if "ttir" in opt.pipeline:
-            pm.add(opt.pipeline["ttir"])
+        if "ttir" in pipeline:
+            pm.add(pipeline["ttir"])
         else:
             CUDABackend._build_ttir_pipeline(pm, capability)
 
@@ -395,7 +391,7 @@ class CUDABackend(BaseBackend):
             pm.add("canonicalize,cse")
 
     @staticmethod
-    def make_ttgir(mod, metadata, opt, capability):
+    def make_ttgir(mod, metadata, opt, capability, pipeline: dict[str, str]):
         # Set maxnreg on all kernels, if it was provided.
         if opt.maxnreg is not None:
             from triton.language._ir import i32_attr
@@ -403,8 +399,8 @@ class CUDABackend(BaseBackend):
 
         pm = PassManager(context=mod.context)
         dump_enabled = enable_debug(pm, mod.context)
-        if "ttgir" in opt.pipeline:
-            pm.add(opt.pipeline["ttgir"])
+        if "ttgir" in pipeline:
+            pm.add(pipeline["ttgir"])
         else:
             CUDABackend._build_ttgir_pipeline(pm, opt, capability, dump_enabled)
 
@@ -427,12 +423,13 @@ class CUDABackend(BaseBackend):
             pm.add("tritongpu-remove-layout-conversions{disable-remat-splitting=true}")
             pm.add("canonicalize,cse")
 
-    def gluon_to_ttgir(self, src, metadata, options, capability):
+    @staticmethod
+    def gluon_to_ttgir(src, metadata, options, capability, pipeline: dict[str, str]):
         mod = src
         pm = PassManager(context=mod.context)
         enable_debug(pm, mod.context)
-        if "gluon" in options.pipeline:
-            pm.add(options.pipeline["gluon"])
+        if "gluon" in pipeline:
+            pm.add(pipeline["gluon"])
         else:
             CUDABackend._build_gluon_pipeline(pm, options)
 
@@ -442,8 +439,9 @@ class CUDABackend(BaseBackend):
         metadata["tensordesc_meta"] = ir.get_tensordesc_metadata(mod)
         return mod
 
-    def _build_llir_pipeline(self, pm, options, capability, context):
-        ptx_version = get_ptx_version_from_options(options, self.target.arch)
+    @staticmethod
+    def _build_llir_pipeline(pm, options, capability, context, arch):
+        ptx_version = get_ptx_version_from_options(options, arch)
 
         if is_enabled(options, "gsan"):
             # GSan introduces layout conversions, so it must run before shared-memory allocation.
@@ -481,15 +479,16 @@ class CUDABackend(BaseBackend):
         if not knobs.compilation.disable_line_info and not knobs.compilation.dump_ir_extract_di_local_variables:
             pm.add("enable-line-info")
 
-    def make_llir(self, src, metadata, options, capability):
+    @staticmethod
+    def make_llir(src, metadata, options, capability, pipeline: dict[str, str], arch):
         mod = src
         # TritonGPU -> LLVM-IR (MLIR)
         pm = PassManager(context=mod.context)
         enable_debug(pm, mod.context)
-        if "llir" in options.pipeline:
-            pm.add(options.pipeline["llir"])
+        if "llir" in pipeline:
+            pm.add(pipeline["llir"])
         else:
-            self._build_llir_pipeline(pm, options, capability, mod.context)
+            CUDABackend._build_llir_pipeline(pm, options, capability, mod.context, arch)
 
         ir.enable_reproducer(pm, mod, 'make_llir')
         with source_diagnostics(mod.context):
@@ -691,15 +690,17 @@ please share the reproducer above with Triton project.
                 os.remove(fbin)
         return cubin
 
-    def add_stages(self, stages, options, language):
+    def add_stages(self, stages, options, language, *, pipeline=None):
         capability = self._parse_arch(options.arch)
+        pipeline = pipeline or {}
         if language == Language.TRITON:
-            stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options, capability)
-            stages["ttgir"] = lambda src, metadata: self.make_ttgir(src, metadata, options, capability)
+            stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options, capability, pipeline)
+            stages["ttgir"] = lambda src, metadata: self.make_ttgir(src, metadata, options, capability, pipeline)
         elif language == Language.GLUON:
             stages["glir"] = lambda src, metadata: src
-            stages["ttgir"] = lambda src, metadata: self.gluon_to_ttgir(src, metadata, options, capability)
-        stages["llir"] = lambda src, metadata: self.make_llir(src, metadata, options, capability)
+            stages["ttgir"] = lambda src, metadata: self.gluon_to_ttgir(src, metadata, options, capability, pipeline)
+        stages["llir"] = lambda src, metadata: self.make_llir(src, metadata, options, capability, pipeline, self.target.
+                                                              arch)
         stages["ptx"] = lambda src, metadata: self.make_ptx(src, metadata, options, self.target.arch)
         stages["cubin"] = lambda src, metadata: self.make_cubin(src, metadata, options, self.target.arch)
         if knobs.runtime.add_stages_inspection_hook is not None:

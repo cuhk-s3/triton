@@ -4,6 +4,7 @@ add_public_tablegen_target(TritonCombineIncGen)
 
 add_triton_library(TritonTransforms
   Combine.cpp
+  AutoDialTransform.cpp
   LoopAwareCSE.cpp
   LoopInvariantCodeMotion.cpp
   LoopPeeling.cpp
@@ -19,6 +20,8 @@ add_triton_library(TritonTransforms
 
   LINK_LIBS PUBLIC
   MLIRPass
+  MLIRParser
+  MLIRTransformDialectTransforms
   MLIRTransformUtils
   MLIRTransforms
   MLIRSCFToControlFlow

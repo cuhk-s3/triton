@@ -57,12 +57,14 @@ def test_inspection(monkeypatch, fresh_knobs, tmp_path: pathlib.Path):
         nonlocal inspect_stages_hook_called
         inspect_stages_hook_called = True
 
-        def make_ttgir_wrapper(src, metadata, options, capability):
+        original_ttgir = stages["ttgir"]
+
+        def make_ttgir_wrapper(src, metadata):
             nonlocal make_ttgir_wrapper_called
             make_ttgir_wrapper_called = True
-            return self.make_ttgir(src, metadata, options, capability)
+            return original_ttgir(src, metadata)
 
-        stages["ttgir"] = lambda src, metadata: make_ttgir_wrapper(src, metadata, options, capability)
+        stages["ttgir"] = make_ttgir_wrapper
 
     @triton.jit
     def k1():

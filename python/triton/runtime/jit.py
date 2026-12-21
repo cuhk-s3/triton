@@ -709,8 +709,6 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return {}, {}, target, backend, binder
 
     def _pack_args(self, backend, kwargs, bound_args, specialization, options):
-        if self._pipeline:
-            options["pipeline"] = self._pipeline
         # Backends can mutate the dictionary while resolving option defaults.
         parsed_options = backend.parse_options(options.copy())
         # signature
@@ -753,9 +751,6 @@ class JITFunction(JITCallable, KernelInterface[T]):
         bound_args, specialization, options = binder(*args, **kwargs)
         if "pipeline" in options:
             raise TypeError("Pass pipeline= to the @jit decorator, not to a kernel launch or warmup")
-        if self._pipeline:
-            # Keep the full stage text off the cache-hit path. _pack_args restores it on a miss.
-            options["pipeline"] = self._pipeline_hash
 
         # add a cache field to the kernel specializations for kernel specific
         # pass pipelines
@@ -801,9 +796,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
 
     def __init__(self, fn, version=None, do_not_specialize=None, do_not_specialize_on_alignment=None, debug=None,
                  noinline=None, repr=None, launch_metadata=None, *, pipeline: dict[str, str] | None = None):
-        self._pipeline = dict(sorted(pipeline.items())) if pipeline else {}
-        self._pipeline_hash = hashlib.sha256(json.dumps(
-            self._pipeline).encode()).hexdigest() if self._pipeline else None
+        self._pipeline = dict(pipeline or {})
         do_not_specialize = do_not_specialize if do_not_specialize else []
         do_not_specialize_on_alignment = do_not_specialize_on_alignment if do_not_specialize_on_alignment else []
 
@@ -1005,7 +998,7 @@ def jit(
 
     :param fn: the function to be jit-compiled
     :type fn: Callable
-    :param pipeline: Compiler stage names mapped to replacement pass sequences.
+    :param pipeline: Compiler stages mapped to replacement MLIR pipeline strings.
         Set this at decoration time. Supported stages depend on the backend.
     """
 

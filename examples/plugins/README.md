@@ -161,8 +161,10 @@ def inspect_stages_hook(self=None, stages=None, options=None, language=None, cap
     if all(arg is None for arg in (stages, options, language, capability)):
         return get_key(), get_hash()
 
-    def make_ttir_wrapper(mod, metadata, opt, capability):
-        mod = self.make_ttir(mod, metadata, opt, capability)
+    original_ttir = stages["ttir"]
+
+    def make_ttir_wrapper(mod, metadata):
+        mod = original_ttir(mod, metadata)
         pm = PassManager(context=mod.context)
         enable_debug(pm, mod.context)
         pm.add("tritongpu-plugin")
@@ -171,7 +173,7 @@ def inspect_stages_hook(self=None, stages=None, options=None, language=None, cap
             pm.run(mod.operation)
         return mod
 
-    stages["ttir"] = lambda src, metadata: make_ttir_wrapper(src, metadata, options, capability)
+    stages["ttir"] = make_ttir_wrapper
 
     return get_key(), get_hash()
 

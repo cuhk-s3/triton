@@ -53,6 +53,7 @@ class ASTSource:
 
     def __init__(self, fn, signature, constexprs=None, attrs=None) -> None:
         self.fn = fn
+        self.pipeline = fn._pipeline
         self.language = Language.TRITON
         self.ext = "ttir"
         self.name = fn.__name__
@@ -73,6 +74,8 @@ class ASTSource:
         get_key = lambda x: x.cache_key if hasattr(x, 'cache_key') else str(x)
         constants_key = '-'.join([get_key(v) for k, v in sorted(self.constants.items())])
         key = f"{self.fn.cache_key}-{str(self.attrs)}-{sorted_sig}-{constants_key}"
+        if self.pipeline:
+            key += f"-pipeline-{sorted(self.pipeline.items())}"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
     def make_ir(self, target: GPUTarget, options, codegen_fns, module_map, context):
@@ -248,14 +251,13 @@ def compile(src, target=None, options=None, _env_vars=None):
     assert isinstance(target, GPUTarget), "target must be of GPUTarget type"
     backend = make_backend(target)
     ir_source = not isinstance(src, ASTSource)
-    # create backend
     if ir_source:
         assert isinstance(src, str), "source must be either AST or a filepath"
         context = Context()
         src = IRSource(src, context, backend)
 
     extra_options = src.parse_options()
-    options = backend.parse_options(dict(options or dict(), **extra_options))
+    options = backend.parse_options(dict(options or {}, **extra_options))
     # create cache manager
     env_vars = get_cache_invalidating_env_vars() if _env_vars is None else _env_vars
     key = get_cache_key(src, backend, options, env_vars=env_vars)
@@ -303,7 +305,10 @@ def compile(src, target=None, options=None, _env_vars=None):
     metadata["triton_version"] = __version__
     # run compilation pipeline  and populate metadata
     stages = dict()
-    backend.add_stages(stages, options, src.language)
+    if not ir_source and src.pipeline:
+        backend.add_stages(stages, options, src.language, pipeline=src.pipeline)
+    else:
+        backend.add_stages(stages, options, src.language)
     first_stage = list(stages.keys()).index(src.ext)
     # when the source is an IR file, don't apply the passes related to this stage. This makes it easier to write IR level tests.
     if ir_source:

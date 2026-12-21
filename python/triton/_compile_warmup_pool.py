@@ -117,12 +117,12 @@ def _restore_dynamic_source(python_function, src):
             )
 
 
-def _make_dynamic_jit_callable(callable_type, args, src, starting_line_number):
+def _make_dynamic_jit_callable(callable_type, args, kwargs, src, starting_line_number):
     python_function = args[0]
     if isinstance(python_function, _CodeGenFunction):
         python_function = python_function.jit_function.fn
     _restore_dynamic_source(python_function, src)
-    function = callable_type(*args)
+    function = callable_type(*args, **kwargs)
     function._unsafe_update_src(src)
     function.starting_line_number = starting_line_number
     return function
@@ -178,7 +178,8 @@ class _JITFunctionPickler(CloudPickler):
             obj._repr,
             obj.launch_metadata,
         )
-        return _make_dynamic_jit_callable, (type(obj), args, obj.src, obj.starting_line_number)
+        kwargs = {"pipeline": obj._pipeline} if isinstance(obj, JITFunction) and obj._pipeline else {}
+        return _make_dynamic_jit_callable, (type(obj), args, kwargs, obj.src, obj.starting_line_number)
 
 
 def _jit_dumps(obj):
@@ -488,7 +489,8 @@ class ProcessPoolWarmupDispatcher:
                 module_name = None
                 qualified_name = None
                 try:
-                    function_key = (type(function), function._fn_name, function.cache_key)
+                    pipeline = frozenset(function._pipeline.items())
+                    function_key = (type(function), function._fn_name, function.cache_key, pipeline)
                     fn_bytes = self._serialized_function_payloads.get(function_key)
                     if fn_bytes is None:
                         fn_bytes = _jit_dumps(function)

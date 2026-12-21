@@ -3,6 +3,17 @@
 
 include "mlir/Pass/PassBase.td"
 
+def AutoDialTransform : Pass<"autodial-transform", "mlir::ModuleOp"> {
+  let summary = "Apply an inline Transform dialect module";
+  let options = [
+    Option<"script", "script", "std::string", "", "Inline Transform module">,
+    Option<"entryPoint", "entry-point", "std::string",
+           [{"__transform_main"}],
+           "Name of the transform.named_sequence to execute, without @">
+  ];
+  let dependentDialects = ["mlir::transform::TransformDialect"];
+}
+
 def TritonCombineOps : Pass</*cli-arg*/"triton-combine", /*Op*/"mlir::ModuleOp"> {
   let summary = "combine ops";
   let description = [{
