@@ -279,8 +279,7 @@ void convertOpResultsFromLayouts(Operation *op,
 }
 
 SmallVector<unsigned> getDotCGASplit(ArrayRef<int64_t> shape,
-                                     unsigned numCTAs,
-                                     unsigned preferredMChunkSize) {
+                                     unsigned numCTAs) {
   int rank = shape.size();
   SmallVector<unsigned> ctaSplit(rank, 1);
   // Split independent batches first.
@@ -291,15 +290,16 @@ SmallVector<unsigned> getDotCGASplit(ArrayRef<int64_t> shape,
 
   int64_t m = shape[rank - 2];
   int64_t n = shape[rank - 1];
+  constexpr unsigned kPreferredChunkSize = 128;
   constexpr unsigned kMinChunkSize = 64;
   auto isLegalChunkSize = [](unsigned chunk) { return chunk >= kMinChunkSize; };
 
   unsigned splitM = 1;
   unsigned splitN = numCTAs;
-  // Prefer a larger M chunk by assigning splitM first.
+  // Prefer a larger M chunk, up to 128 elements, by assigning splitM first.
   // splitN gets the remaining CTAs as long as each N chunk has at least 64
   // elements.
-  for (unsigned chunkM = preferredMChunkSize; isLegalChunkSize(chunkM);
+  for (unsigned chunkM = kPreferredChunkSize; isLegalChunkSize(chunkM);
        chunkM /= 2) {
     splitM = std::clamp<unsigned>(m / chunkM, 1, numCTAs);
     splitN = numCTAs / splitM;
@@ -312,7 +312,7 @@ SmallVector<unsigned> getDotCGASplit(ArrayRef<int64_t> shape,
   return ctaSplit;
 }
 
-void assignDotCGALayout(triton::DotOp dot, unsigned preferredMChunkSize) {
+void assignDotCGALayout(triton::DotOp dot) {
   MLIRContext *ctx = dot.getContext();
 
   auto aTy = cast<RankedTensorType>(dot.getA().getType());
@@ -323,8 +323,7 @@ void assignDotCGALayout(triton::DotOp dot, unsigned preferredMChunkSize) {
   auto bLayout = cast<ttg::DotOperandEncodingAttr>(bTy.getEncoding());
   auto dLayout = cast<ttg::BlockedEncodingAttr>(dTy.getEncoding());
 
-  auto ctaSplit = getDotCGASplit(dTy.getShape(), ttg::getNumCTAs(dLayout),
-                                preferredMChunkSize);
+  auto ctaSplit = getDotCGASplit(dTy.getShape(), ttg::getNumCTAs(dLayout));
   SmallVector<unsigned> ctaOrder;
   for (unsigned dim = dTy.getRank(); dim > 0; --dim)
     ctaOrder.push_back(dim - 1);
@@ -425,22 +424,15 @@ void assignReduceCGALayout(triton::ReduceOp reduce) {
 struct AssignCGALayoutsPass
     : public impl::TritonNvidiaGPUAssignCGALayoutsPassBase<
           AssignCGALayoutsPass> {
-  using TritonNvidiaGPUAssignCGALayoutsPassBase::
-      TritonNvidiaGPUAssignCGALayoutsPassBase;
-
   void runOnOperation() override {
     ModuleOp mod = getOperation();
-    if (preferredMChunkSize != 64 && preferredMChunkSize != 128) {
-      mod.emitError("preferred-m-chunk-size must be 64 or 128");
-      return signalPassFailure();
-    }
     unsigned numCTAs = ttg::TritonGPUDialect::getNumCTAs(mod);
     if (numCTAs == 1)
       return;
 
     mod.walk([&](Operation *op) {
       if (auto dot = dyn_cast<triton::DotOp>(op))
-        assignDotCGALayout(dot, preferredMChunkSize);
+        assignDotCGALayout(dot);
       if (auto reduce = dyn_cast<triton::ReduceOp>(op))
         assignReduceCGALayout(reduce);
     });

@@ -28,15 +28,13 @@ namespace gpu {
 // still want to allow vectorization for the src/destination layout up to
 // 16bytes.
 static Attribute pickDescriptorLoadStoreLayout(int numWarps, int threadsPerWarp,
-                                               RankedTensorType type,
-                                               int vectorWidthBits) {
+                                               RankedTensorType type) {
   auto shapePerCTA = triton::gpu::getShapePerCTA(type);
   int numElems = product<int64_t>(shapePerCTA);
   int numThreads = numWarps * threadsPerWarp;
   int numElemsPerThread = std::max(numElems / numThreads, 1);
 
-  int maxVectorSize =
-      std::max(1, vectorWidthBits / static_cast<int>(type.getElementTypeBitWidth()));
+  int maxVectorSize = 128 / type.getElementTypeBitWidth();
 
   int vectorSize = std::min(numElemsPerThread, maxVectorSize);
   SmallVector<unsigned> sizePerThread(type.getRank(), 1);
@@ -53,8 +51,7 @@ static Attribute pickDescriptorLoadStoreLayout(int numWarps, int threadsPerWarp,
 }
 
 static void pickDescriptorLoadStoreLayout(
-    ModuleOp moduleOp, llvm::MapVector<Operation *, Attribute> &layoutMap,
-    int vectorWidthBits) {
+    ModuleOp moduleOp, llvm::MapVector<Operation *, Attribute> &layoutMap) {
   int threadsPerWarp = TritonGPUDialect::getThreadsPerWarp(moduleOp);
   moduleOp.walk([&](Operation *op) {
     int numWarps = lookupNumWarps(op);
@@ -62,19 +59,16 @@ static void pickDescriptorLoadStoreLayout(
       if (load->getNumResults() == 1)
         layoutMap[op] = pickDescriptorLoadStoreLayout(
             numWarps, threadsPerWarp,
-            cast<RankedTensorType>(load->getResult(0).getType()), vectorWidthBits);
+            cast<RankedTensorType>(load->getResult(0).getType()));
     }
     if (auto store = dyn_cast<DescriptorStoreLikeOpInterface>(op)) {
       layoutMap[op] = pickDescriptorLoadStoreLayout(numWarps, threadsPerWarp,
-                                                    store.getSrc().getType(),
-                                                    vectorWidthBits);
+                                                    store.getSrc().getType());
     }
   });
 }
 
 struct CoalescePass : public impl::TritonGPUCoalesceBase<CoalescePass> {
-  using TritonGPUCoalesceBase::TritonGPUCoalesceBase;
-
   static Type getNewType(Type type, Attribute encoding) {
     RankedTensorType tensorType = cast<RankedTensorType>(type);
     return tensorType.cloneWithEncoding(encoding);
@@ -111,8 +105,7 @@ struct CoalescePass : public impl::TritonGPUCoalesceBase<CoalescePass> {
     });
 
     // Also pick a layout for descriptor load/store ops.
-    pickDescriptorLoadStoreLayout(moduleOp, layoutMap,
-                                  descriptorVectorWidthBits);
+    pickDescriptorLoadStoreLayout(moduleOp, layoutMap);
 
     // For each memory op that has a layout L1:
     // 1. Create a coalesced memory layout L2 of the pointer operands

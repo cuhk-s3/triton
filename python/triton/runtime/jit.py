@@ -610,11 +610,6 @@ def _replace_jit_callables(obj):
 
 
 def compute_cache_key(kernel_key_cache, specialization, options):
-    if "dials" in options or "named_layouts" in options:
-        options = options.copy()
-        for name in ("dials", "named_layouts"):
-            if name in options:
-                options[name] = json.dumps(options.pop(name), sort_keys=True)
     options_key = str(options)
     key = (tuple(specialization), options_key)
     cache_key = kernel_key_cache.get(key, None)
@@ -761,8 +756,6 @@ class JITFunction(JITCallable, KernelInterface[T]):
         if self._pipeline:
             # Keep the full stage text off the cache-hit path. _pack_args restores it on a miss.
             options["pipeline"] = self._pipeline_hash
-        if self._dials:
-            options.setdefault("dials", self._dials)
 
         # add a cache field to the kernel specializations for kernel specific
         # pass pipelines
@@ -807,12 +800,10 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return self._fn_name if self._repr is None else self._repr(_)
 
     def __init__(self, fn, version=None, do_not_specialize=None, do_not_specialize_on_alignment=None, debug=None,
-                 noinline=None, repr=None, launch_metadata=None, *, pipeline: dict[str, str] | None = None,
-                 dials: dict[str, Any] | None = None):
+                 noinline=None, repr=None, launch_metadata=None, *, pipeline: dict[str, str] | None = None):
         self._pipeline = dict(sorted(pipeline.items())) if pipeline else {}
         self._pipeline_hash = hashlib.sha256(json.dumps(
             self._pipeline).encode()).hexdigest() if self._pipeline else None
-        self._dials = dict(dials) if dials is not None else {}
         do_not_specialize = do_not_specialize if do_not_specialize else []
         do_not_specialize_on_alignment = do_not_specialize_on_alignment if do_not_specialize_on_alignment else []
 
@@ -982,7 +973,6 @@ def jit(
     debug: Optional[bool] = None,
     noinline: Optional[bool] = None,
     pipeline: dict[str, str] | None = None,
-    dials: dict[str, Any] | None = None,
 ) -> Callable[[T], JITFunction[T]]:
     ...
 
@@ -998,7 +988,6 @@ def jit(
     debug: Optional[bool] = None,
     noinline: Optional[bool] = None,
     pipeline: dict[str, str] | None = None,
-    dials: dict[str, Any] | None = None,
 ) -> KernelInterface[T]:
     """
     Decorator for JIT-compiling a function using the Triton compiler.
@@ -1018,11 +1007,6 @@ def jit(
     :type fn: Callable
     :param pipeline: Compiler stage names mapped to replacement pass sequences.
         Set this at decoration time. Supported stages depend on the backend.
-    :param dials: JSON-compatible compiler configuration forwarded to compilation stages.
-        A launch-time dials dictionary replaces the decorator preset for that launch.
-        Pass dials={} to compile without the preset.
-        For example, kernel[grid](..., dials={"llvm-opt-level": 2}).
-        See the selected backend for supported options and defaults.
     """
 
     def decorator(fn: T) -> JITFunction[T]:
@@ -1042,7 +1026,6 @@ def jit(
                 repr=repr,
                 launch_metadata=launch_metadata,
                 pipeline=pipeline,
-                dials=dials,
             )
 
     if fn is not None:

@@ -149,10 +149,8 @@ struct LLVMOptionSettings {
   }
 
   void enable(const std::vector<std::string> &flags) {
-    for (const std::string &flag : flags) {
-      auto [name, value] = StringRef(flag).split('=');
-      set(name.str(), name.size() == flag.size() ? "true" : value.str());
-    }
+    for (const std::string &flag : flags)
+      setFlag(flag, true);
   }
 
   // DISABLE_LLVM_OPT may hold a comma separated list of LLVM flags to turn on,
@@ -199,10 +197,9 @@ void installTritonDAGScheduler() {
       ->setInitialValue(createTritonDAGScheduler);
 }
 
-std::unique_ptr<TargetMachine> createTargetMachine(
-    llvm::Module *module, std::string proc, bool enable_fp_fusion,
-    const std::string &features,
-    llvm::CodeGenOptLevel level = llvm::CodeGenOptLevel::Aggressive) {
+std::unique_ptr<TargetMachine>
+createTargetMachine(llvm::Module *module, std::string proc,
+                    bool enable_fp_fusion, const std::string &features) {
   std::string error;
   auto target =
       llvm::TargetRegistry::lookupTarget(module->getTargetTriple(), error);
@@ -215,7 +212,9 @@ std::unique_ptr<TargetMachine> createTargetMachine(
   opt.MCOptions.PreserveAsmComments = true;
   std::unique_ptr<llvm::TargetMachine> machine{target->createTargetMachine(
       module->getTargetTriple(), proc, features, opt, llvm::Reloc::PIC_,
-      std::nullopt, disableLLVMOpt ? llvm::CodeGenOptLevel::None : level)};
+      std::nullopt,
+      disableLLVMOpt ? llvm::CodeGenOptLevel::None
+                     : llvm::CodeGenOptLevel::Aggressive)};
   return machine;
 }
 
@@ -298,13 +297,10 @@ translateLLVMIRToMIR(llvm::Module &module, const std::string &triple,
   return result;
 }
 
-std::string
-translateLLVMIRToASM(llvm::Module &module, const std::string &triple,
-                     const std::string &proc, const std::string &features,
-                     const std::vector<std::string> &flags,
-                     bool enable_fp_fusion, bool isObject, bool canonicalizeGEP,
-                     llvm::CodeGenOptLevel level, bool lowerGEP, bool earlyCSE,
-                     bool earlyCSEMemorySSA) {
+std::string translateLLVMIRToASM(
+    llvm::Module &module, const std::string &triple, const std::string &proc,
+    const std::string &features, const std::vector<std::string> &flags,
+    bool enable_fp_fusion, bool isObject, bool canonicalizeGEP) {
   using namespace mlir;
 
   LLVMOptionSettings options;
@@ -318,8 +314,7 @@ translateLLVMIRToASM(llvm::Module &module, const std::string &triple,
   // Set up target information before inlining so target-specific inline
   // compatibility checks use the backend's TTI.
   module.setTargetTriple(Triple(triple));
-  auto machine =
-      createTargetMachine(&module, proc, enable_fp_fusion, features, level);
+  auto machine = createTargetMachine(&module, proc, enable_fp_fusion, features);
   module.setDataLayout(machine->createDataLayout());
 
   // inline everything
@@ -356,9 +351,8 @@ translateLLVMIRToASM(llvm::Module &module, const std::string &triple,
     llvm::legacy::PassManager cleanup;
     cleanup.add(llvm::createTargetTransformInfoWrapperPass(
         machine->getTargetIRAnalysis()));
-    cleanup.add(llvm::createSeparateConstOffsetFromGEPPass(lowerGEP));
-    if (earlyCSE)
-      cleanup.add(llvm::createEarlyCSEPass(earlyCSEMemorySSA));
+    cleanup.add(llvm::createSeparateConstOffsetFromGEPPass());
+    cleanup.add(llvm::createEarlyCSEPass());
     cleanup.run(module);
   }
   // emit machine code
@@ -673,26 +667,9 @@ void init_triton_llvm(py::module_ &m) {
       [](llvm::Module *mod, const llvm::OptimizationLevel &opt,
          std::string arch, std::string features, std::vector<std::string> flags,
          bool enable_fp_fusion, bool disable_slp_vectorizer,
-         bool disable_vector_combine, bool expand_masked_div_rem,
-         bool loop_unrolling, bool loop_interleaving, bool loop_vectorization,
-         bool break_struct_phi, unsigned pre_vectorize_instcombine_iterations,
-         std::optional<bool> loop_interchange, std::optional<bool> loop_fusion,
-         std::optional<bool> merge_functions,
-         std::optional<int> inliner_threshold, unsigned size_level) {
+         bool disable_vector_combine, bool expand_masked_div_rem) {
         if (mlir::triton::tools::getBoolEnv("DISABLE_LLVM_OPT"))
           return;
-        // Only the kernel definition gets size hints. Leave linked helpers
-        // and functions that prohibit optimization untouched.
-        if (size_level) {
-          for (auto &fn : *mod) {
-            if (fn.isDeclaration() || !fn.hasExternalLinkage() ||
-                fn.hasOptNone())
-              continue;
-            fn.addFnAttr(llvm::Attribute::OptimizeForSize);
-            if (size_level == 2)
-              fn.addFnAttr(llvm::Attribute::MinSize);
-          }
-        }
         // Declare the same flags as codegen even though IR optimization does
         // not read them: compilations can only share the option registry, and
         // thus run in parallel, while their flag sets are identical.
@@ -738,18 +715,9 @@ void init_triton_llvm(py::module_ &m) {
           instrCbPtr = &passInstrCb;
 
         PipelineTuningOptions tuningOptions;
-        tuningOptions.LoopUnrolling = loop_unrolling;
-        tuningOptions.LoopInterleaving = loop_interleaving;
-        tuningOptions.LoopVectorization = loop_vectorization;
-        // Preserve LLVM's flag-dependent pipeline defaults when omitted.
-        if (loop_interchange)
-          tuningOptions.LoopInterchange = *loop_interchange;
-        if (loop_fusion)
-          tuningOptions.LoopFusion = *loop_fusion;
-        if (merge_functions)
-          tuningOptions.MergeFunctions = *merge_functions;
-        if (inliner_threshold)
-          tuningOptions.InlinerThreshold = *inliner_threshold;
+        tuningOptions.LoopUnrolling = true;
+        tuningOptions.LoopInterleaving = true;
+        tuningOptions.LoopVectorization = true;
         // TODO: currently we run SLP vectorizer with an empty target machine.
         // This cause the vectorizer to create larger vector which could be bad.
         // Disabling it would currently cause regressions as this pass also
@@ -796,13 +764,8 @@ void init_triton_llvm(py::module_ &m) {
               // Triton generates large structure of scalars which may pessimise
               // optimizations, we run a pass to break up phi of struct to make
               // sure all the struct are removed for the following passes.
-              if (break_struct_phi)
-                fpm.addPass(BreakStructPhiNodesPass());
-              if (pre_vectorize_instcombine_iterations) {
-                InstCombineOptions opts;
-                opts.setMaxIterations(pre_vectorize_instcombine_iterations);
-                fpm.addPass(InstCombinePass(opts));
-              }
+              fpm.addPass(BreakStructPhiNodesPass());
+              fpm.addPass(InstCombinePass());
             });
         bool enableAddressSanitizer =
             mlir::triton::tools::getBoolEnv("TRITON_ENABLE_ASAN");
@@ -825,14 +788,6 @@ void init_triton_llvm(py::module_ &m) {
       py::arg("disable_slp_vectorizer") = false,
       py::arg("disable_vector_combine") = false,
       py::arg("expand_masked_div_rem") = false,
-      py::arg("loop_unrolling") = true, py::arg("loop_interleaving") = true,
-      py::arg("loop_vectorization") = true, py::arg("break_struct_phi") = true,
-      py::arg("pre_vectorize_instcombine_iterations") =
-          llvm::InstCombineDefaultMaxIterations,
-      py::arg("loop_interchange") = py::none(),
-      py::arg("loop_fusion") = py::none(),
-      py::arg("merge_functions") = py::none(),
-      py::arg("inliner_threshold") = py::none(), py::arg("size_level") = 0,
       py::call_guard<py::gil_scoped_release>());
 
   m.def(
@@ -840,11 +795,7 @@ void init_triton_llvm(py::module_ &m) {
       [](std::string llvmIR, std::string triple, std::string proc,
          std::string features, std::vector<std::string> flags,
          bool enable_fp_fusion, bool isObject, bool canonicalizeGEP,
-         bool sched4reg, int codegenOptLevel, bool lowerGEP, bool earlyCSE,
-         bool earlyCSEMemorySSA) -> py::object {
-        auto level = llvm::CodeGenOpt::getLevel(codegenOptLevel);
-        if (!level)
-          throw py::value_error("codegen_opt_level must be between 0 and 3");
+         bool sched4reg) -> py::object {
         std::string obj;
         {
           // when allow_threads goes out of scope, gil will be released
@@ -863,10 +814,9 @@ void init_triton_llvm(py::module_ &m) {
                 "failed to parse IR: " + error.getMessage() +
                 "lineno: " + std::to_string(error.getLineNo()));
           }
-          obj = translateLLVMIRToASM(*module, triple, proc, features, flags,
-                                     enable_fp_fusion, isObject,
-                                     canonicalizeGEP, *level, lowerGEP,
-                                     earlyCSE, earlyCSEMemorySSA);
+          obj =
+              translateLLVMIRToASM(*module, triple, proc, features, flags,
+                                   enable_fp_fusion, isObject, canonicalizeGEP);
         }
         if (isObject)
           return py::object(py::bytes(obj.c_str(), obj.size()));
@@ -876,9 +826,7 @@ void init_triton_llvm(py::module_ &m) {
       py::arg("llvm_ir"), py::arg("triple"), py::arg("proc"),
       py::arg("features"), py::arg("flags"), py::arg("enable_fp_fusion"),
       py::arg("is_object"), py::arg("canonicalize_gep"),
-      py::arg("sched4reg") = false, py::arg("codegen_opt_level") = 3,
-      py::arg("lower_gep") = false, py::arg("early_cse") = true,
-      py::arg("early_cse_memory_ssa") = false);
+      py::arg("sched4reg") = false);
 
   m.def("translate_to_mir",
         [](std::string llvmIR, std::string triple, std::string proc,

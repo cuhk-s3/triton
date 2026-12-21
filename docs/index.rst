@@ -40,17 +40,6 @@ Triton API
    python-api/triton-semantics
 
 
-AutoDial
---------
-
-.. toctree::
-   :maxdepth: 1
-   :caption: AutoDial
-
-   autodial/autodial
-   autodial/layout-search-space
-
-
 Gluon
 -----
 
@@ -100,5 +89,6 @@ Check out the following documents to learn more about Triton and how it compares
    programming-guide/chapter-2/related-work
    programming-guide/chapter-3/debugging
    programming-guide/chapter-3/fpsan
+   autodial/autodial
 
 .. _Triton: https://github.com/triton-lang/triton

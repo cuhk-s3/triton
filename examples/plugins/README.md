@@ -1,10 +1,8 @@
 # Triton TTIR and TTGIR Out of Tree Plugin Passes
 
 ## Overview
-For existing CUDA passes, use [AutoDial](../../docs/autodial/autodial.rst)
-to change supported options or `pipeline` to edit the pass sequence.
-Triton includes the AutoDial bindings in its native library. These options
-require no external plugin.
+For existing CUDA passes, edit the [MLIR pipeline](../../docs/autodial/autodial.rst)
+to change pass order and options directly. No external plugin is needed.
 
 Use a plugin to register new passes or dialects. Examples 2 and 3 show
 how to insert a registered pass with a Python stage hook or a CUDA stage
@@ -264,11 +262,9 @@ h = custom_kernel[(1,)](BLOCK_SIZE=1024)
 print(h.asm["ttir"])
 ```
 
-To combine this plugin with a TTIR dial, export with the dial already
-set, for example `backend.get_default_pipeline({"dials": {"combine-addptr": False}})`.
-Edit the returned TTIR before decorating the kernel. Launch-time MLIR dials apply only to stages
-the backend still builds. Leave `ttgir` out of the replacement dictionary
-when using AutoDial layout tracing.
+To change a pass option alongside the plugin, edit the exported string
+before decorating the kernel. For example, use
+`ttir = ttir.replace("combine-addptr=true", "combine-addptr=false", 1)`.
 
 ## Example 4: Editing complete CUDA stages outside the compiler
 

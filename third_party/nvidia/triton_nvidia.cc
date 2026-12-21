@@ -6,8 +6,6 @@
 #include "lib/TritonNVIDIAGPUToLLVM/TargetInfo.h"
 #include "mlir/Bindings/Python/NanobindAdaptors.h"
 #include "mlir/CAPI/IR.h"
-#include "mlir/CAPI/Pass.h"
-#include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "nvidia/hopper/include/Transforms/Passes.h"
 #include "nvidia/include/Dialect/NVWS/Transforms/Passes.h"
@@ -179,11 +177,6 @@ void checkMatmulConstraints(const std::string &A_dtype,
 } // namespace
 
 void init_triton_nvidia(py::module_ &m) {
-  m.def_submodule("autodial")
-      .def("add_assign_cga_layouts", [](MlirPassManager pm, int size) {
-        unwrap(pm)->addPass(
-            ttng::createTritonNvidiaGPUAssignCGALayoutsPass({size}));
-      });
   ttng::registerTritonNvidiaGPUPasses();
   mlir::triton::registerTritonNVIDIAGPUToLLVMPasses();
   mlir::triton::registerNVGPUToLLVMPasses();
